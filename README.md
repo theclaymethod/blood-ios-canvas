@@ -9,7 +9,7 @@ A local SwiftUI and React Native simulator IDE written in pure [Blood](https://g
 - **React Native sideloading + in-browser SQLite:** Drag-and-drop `.tsx`/`.jsx` apps (including the bundled `Stride` fitness app) talking to `/api/db/*` via an in-browser SQLite + IndexedDB/Service Worker backend with zero external server.
 - **Multi-instance fleet + 17 WebMCP device hooks:** Spawn side-by-side iPhone instances in one tab and drive them via `document.modelContext` / `window.__iosCanvasMCP` (`sim.spawn`, `sim.list`, `sim.kill`, `device.tap`, `device.shake`, `device.accelerometer`, `device.location`, `device.battery`, `device.network`, `device.push_notification`, `device.deep_link`, `device.camera`, `device.compass`, `device.haptics`, `device.biometrics`, `device.hierarchy`, `db.query`).
 - **Pure Blood `wasm32` `.ipa` / Mach-O / AArch64 layer (`864 KB`, `0` imports):** Unpacks `.ipa` ZIPs, parses XML and binary `bplist00` `Info.plist`, inspects 64-bit Mach-O headers/frameworks/symbols, runs an AArch64 micro-emulator (`75.99 MIPS` in Node WASM), and persists OPFS snapshots (`1.4 ms` restore after reload).
-- **Native macOS app + local Codex CLI chat (`4.9 MB`, zero Electron):** `Blood iOS Canvas.app` wraps the local Blood server in `WKWebView` and wires the `Chat` tab to your local `codex exec` CLI.
+- **Native macOS wrapper (`5.1 MB`, zero Electron):** `Blood iOS Canvas.app` wraps the local Blood server in `WKWebView`.
 
 ## Quickstart
 

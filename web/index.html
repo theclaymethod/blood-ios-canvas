@@ -157,7 +157,6 @@
       <button role="tab" id="tab-code" data-value="code" aria-controls="panel-code"><svg class="icon"><use href="#i-braces"/></svg>Code</button>
       <button role="tab" id="tab-inspect" data-value="inspect" aria-controls="panel-inspect"><svg class="icon"><use href="#i-target"/></svg>Inspect</button>
       <button role="tab" id="tab-console" data-value="console" aria-controls="panel-console"><svg class="icon"><use href="#i-terminal"/></svg>Console</button>
-      <button role="tab" id="tab-chat" data-value="chat" aria-controls="panel-chat"><svg class="icon"><use href="#i-chat"/></svg>Chat</button>
       <button role="tab" id="tab-device" data-value="device" aria-controls="panel-device"><svg class="icon"><use href="#i-phone"/></svg>Device</button>
     </div>
     <div class="diagnostics" id="diagnostics" role="alert" hidden></div>
@@ -189,31 +188,6 @@
     </div>
     <div class="panel scroll" role="tabpanel" id="panel-inspect" aria-labelledby="tab-inspect" hidden></div>
     <div class="panel scroll" role="tabpanel" id="panel-console" aria-labelledby="tab-console" hidden><ol id="console"></ol></div>
-    <div class="panel chat-panel" role="tabpanel" id="panel-chat" aria-labelledby="tab-chat" hidden>
-      <div class="chat-header">
-        <div class="chat-status" id="chat-status" role="status">
-          <span class="chat-dot" id="chat-dot" aria-hidden="true"></span>
-          <span id="chat-status-text">Checking Codex CLI…</span>
-        </div>
-        <div class="chat-controls">
-          <div class="segmented" role="radiogroup" aria-label="Chat mode" id="chat-mode">
-            <button role="radio" data-value="edit" aria-checked="true">Edit active file</button>
-            <button role="radio" data-value="ask" aria-checked="false">Ask</button>
-          </div>
-          <label class="checkbox" title="Automatically apply updated code to the simulator">
-            <input type="checkbox" id="chat-auto-apply"> Auto-apply
-          </label>
-        </div>
-      </div>
-      <ol class="chat-messages" id="chat-messages" aria-live="polite"></ol>
-      <form class="chat-composer" id="chat-form">
-        <textarea id="chat-input" rows="2" placeholder="Describe a change to the active file… (⌘↵ to send)" aria-label="Chat prompt"></textarea>
-        <div class="chat-composer-bar">
-          <span class="chat-target" id="chat-target"></span>
-          <button class="button primary" type="submit" id="chat-send"><svg class="icon"><use href="#i-send"/></svg>Send</button>
-        </div>
-      </form>
-    </div>
     <div class="panel scroll" role="tabpanel" id="panel-device" aria-labelledby="tab-device" hidden>
       <div class="field"><span>Device</span><label class="select"><span class="sr">Device</span><select data-device-select></select><svg class="icon"><use href="#i-chevron"/></svg></label></div>
       <div class="field"><span>Screen size</span><span id="device-size"></span></div>

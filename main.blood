@@ -30,7 +30,7 @@ priv fn current_branch() -> str needs { std.sys.Process } {
     }
 }
 
-pub fn main() -> u8 fails { http.RouteConflict, http.WorkerLimitExceeded } {
+pub fn main() -> u8 fails { http.RouteConflict } {
     provide { std.sys.Host } {
         let options = cli.parse<Options>(std.os.args()) catch { usage => return cli.report(usage) }
         try {
@@ -39,9 +39,7 @@ pub fn main() -> u8 fails { http.RouteConflict, http.WorkerLimitExceeded } {
             let signals = std.sys.Signals.open([.Int, .Term])?
             defer signals.close() ?? ()
             let workspace = server.Workspace.open(move projects, FIRST_PROJECT)
-            provide { std.tasks.PoolTasks } {
-                server.serve(port, move workspace, codex_chat.Codex.find(), signals)?
-            }
+            server.serve(port, move workspace, signals)?
             0
         } catch {
             std.sys.IoError { path, kind } => {
