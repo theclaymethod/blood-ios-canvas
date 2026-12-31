@@ -1,0 +1,1889 @@
+/// Runs SwiftUI view code against the runtime state and dispatches phone actions back into it.
+namespace swift_eval
+
+const MAX_CALLS: u64 = 60
+const MAX_STEPS: u64 = 400_000
+const MAX_ITEMS: i64 = 1000
+
+// ---------------------------------------------------------------- state text
+
+priv fn escape(s: str, chars: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let hit = c == '%'
+        for j in 0..chars.len() { if chars.byte(j) == c { hit = true } }
+        if hit { return escape_slow(s, chars) }
+    }
+    out.push(s)
+    out
+}
+
+priv fn escape_slow(s: str, chars: str) -> str {
+    let out = s.replace("%", "%25")
+    for i in 0..chars.len() {
+        let c = std.text.from_scalar(chars.byte(i).to_u32())
+        let code = if c == "," { "%2C" } else if c == ";" { "%3B" } else { "%3D" }
+        out = out.replace(c, code)
+    }
+    out
+}
+
+priv fn unescape(s: str) -> str {
+    if !s.contains("%") { return swift_parser.part(s, 0, s.len()) }
+    s.replace("%3D", "=").replace("%3B", ";").replace("%2C", ",").replace("%25", "%")
+}
+
+/// Splits a state list such as `1,3`. An empty entry is an empty list.
+pub fn list_items(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() { return out }
+    for raw in text.split(",") { out.push(unescape(raw)) }
+    out
+}
+
+pub fn list_text(items: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for item in items { parts.push(escape(item, ",")) }
+    std.text.join(parts, ",")
+}
+
+priv fn read(state: Map<str, str>, key: str) -> str {
+    state.get_cloned(key) ?? ""
+}
+
+priv fn write(mut state: Map<str, str>, key: str, value: str) {
+    state.insert(key.clone(), value.clone())
+}
+
+/// Adds or removes `item`. Answers whether it is now present.
+priv fn toggle_item(mut state: Map<str, str>, key: str, item: str) -> bool {
+    let kept: Vec<str> = []
+    let had = false
+    for x in list_items(read(state, key)) {
+        if x == item { had = true } else { kept.push(x.clone()) }
+    }
+    if !had { kept.push(item.clone()) }
+    write(mut state, key, list_text(kept))
+    !had
+}
+
+// ---------------------------------------------------------------- dispatcher
+
+priv fn dispatch_one(action: str, payload: str, mut state: Map<str, str>) -> str {
+    let colon = action.find(":") ?? action.len()
+    let verb = swift_parser.part(action, 0, colon)
+    let rest = if colon < action.len() { swift_parser.part(action, colon + 1, action.len()) } else { "" }
+    let target = unescape(rest)
+    match verb {
+        "tab" => {
+            if target.is_empty() { return "Ignored: tab needs a name" }
+            write(mut state, "active_tab", target)
+            "Switched to $target"
+        }
+        "like" => {
+            if target.is_empty() { return "Ignored: like needs a post id" }
+            if toggle_item(mut state, "liked_posts", target) { "Liked post $target" } else { "Unliked post $target" }
+        }
+        "bookmark" => {
+            if target.is_empty() { return "Ignored: bookmark needs a post id" }
+            if toggle_item(mut state, "bookmarked_posts", target) { "Saved post $target" } else { "Removed post $target from saved" }
+        }
+        "follow" => {
+            if target.is_empty() { return "Ignored: follow needs a user id" }
+            if toggle_item(mut state, "followed_users", target) { "Following $target" } else { "Unfollowed $target" }
+        }
+        "story" => {
+            write(mut state, "active_story", target)
+            if target.is_empty() { return "Closed story" }
+            let seen = list_items(read(state, "seen_stories"))
+            if !seen.contains(target) {
+                seen.push(target.clone())
+                write(mut state, "seen_stories", list_text(seen))
+            }
+            "Opened story from $target"
+        }
+        "create_post" => {
+            let caption = payload.trim()
+            if caption.is_empty() { return "Write a caption before sharing" }
+            let drafts: Vec<str> = [caption.clone()]
+            for old in list_items(read(state, "drafts")) { drafts.push(old.clone()) }
+            write(mut state, "drafts", list_text(drafts))
+            write(mut state, "active_tab", "home")
+            for key in state.keys() { if key.ends_with(".caption") { write(mut state, key, "") } }
+            "Shared a post: $caption"
+        }
+        "toggle_dark" | "dark_mode" => {
+            let on = read(state, "dark_mode") != "true"
+            write(mut state, "dark_mode", if on { "true" } else { "false" })
+            if on { "Dark mode on" } else { "Dark mode off" }
+        }
+        "set" => {
+            let eq = rest.find("=") ?? rest.len()
+            if eq == rest.len() { return "Ignored: set needs key=value" }
+            let key = unescape(swift_parser.part(rest, 0, eq))
+            let value = unescape(swift_parser.part(rest, eq + 1, rest.len()))
+            write(mut state, key, value)
+            "$key = $value"
+        }
+        "bind" => {
+            if target.is_empty() { return "Ignored: bind needs a key" }
+            write(mut state, target, payload)
+            "$target = $payload"
+        }
+        "log" => target
+        _ => "Unknown action '$action'"
+    }
+}
+
+/// Applies one phone action, or several joined with `;`, and returns the console lines.
+pub fn dispatch_action(action_id: str, payload: str, mut state: Map<str, str>) -> Vec<str> {
+    let logs: Vec<str> = []
+    for action in action_id.split(";") {
+        if !action.is_empty() { logs.push(dispatch_one(action, payload, mut state)) }
+    }
+    if logs.is_empty() { logs.push("Ignored: empty action") }
+    logs
+}
+
+// ---------------------------------------------------------------- evaluator
+
+pub struct Machine {
+    pub state: Map<str, str>
+    pub notes: Vec<Note>
+    scope: Vec<swift_ast.Local>
+    /// First local visible to the running function.
+    base: u64
+    owners: Vec<swift_ast.Value>
+    stores: Vec<swift_ast.Field>
+    calls: u64
+    steps: u64
+    /// Identity of the enclosing `ForEach` rows, so repeated views keep separate `@State`.
+    ident: str
+    acting: bool
+    writes: Map<str, str>
+    intents: Vec<str>
+    logs: Vec<str>
+    last_key: str
+}
+
+pub struct Note {
+    pub pos: swift_ast.Pos
+    pub level: str
+    pub message: str
+}
+
+pub fn Machine.new(state: Map<str, str>) -> Machine {
+    Machine {
+        state: state.clone()
+        notes: []
+        scope: []
+        base: 0
+        owners: []
+        stores: []
+        calls: 0
+        steps: 0
+        ident: ""
+        acting: false
+        writes: Map.new()
+        intents: []
+        logs: []
+        last_key: ""
+    }
+}
+
+priv fn Machine.error(mut m: Machine, pos: swift_ast.Pos, message: str) {
+    m.notes.push(Note { pos: pos, level: "error", message: message.clone() })
+}
+
+priv fn Machine.warn(mut m: Machine, pos: swift_ast.Pos, message: str) {
+    m.notes.push(Note { pos: pos, level: "warning", message: message.clone() })
+}
+
+priv enum Flow {
+    Next
+    Done { value: swift_ast.Value }
+}
+
+pub fn show(v: swift_ast.Value) -> str {
+    match v {
+        .Nil => "nil"
+        .Bool(on) => if on { "true" } else { "false" }
+        .Int(n) => "$n"
+        .Double(n) => {
+            let s = "$n"
+            if s.contains(".") || s.contains("e") || s.contains("n") { s } else { "$s.0" }
+        }
+        .Text(s) => s.clone()
+        .Case { name, .. } => name.clone()
+        .Array { items } => {
+            let parts: Vec<str> = []
+            for item in items { parts.push(show(item)) }
+            let body = std.text.join(parts, ", ")
+            "[$body]"
+        }
+        .Object { ty, .. } => ty.clone()
+        .Store(ty) => ty.clone()
+        .Binding { value, .. } => if value.is_empty() { "" } else { show(value[0]) }
+        .Paint { name, .. } => name.clone()
+        .View(node) => node.name.clone()
+        .Closure { .. } => "(Function)"
+        .TypeRef(name) => name.clone()
+    }
+}
+
+/// Text form of a value inside the runtime state.
+priv fn encode(v: swift_ast.Value) -> str {
+    match v {
+        .Nil => ""
+        .Array(items) => {
+            let parts: Vec<str> = []
+            for item in items { parts.push(encode(item)) }
+            list_text(parts)
+        }
+        _ => show(v)
+    }
+}
+
+priv fn list_type(ty: str) -> Option<str> {
+    if ty.starts_with("[") && ty.ends_with("]") { return .Some(swift_parser.part(ty, 1, ty.len() - 1)) }
+    if ty.starts_with("Set<") && ty.ends_with(">") { return .Some(swift_parser.part(ty, 4, ty.len() - 1)) }
+    .None
+}
+
+priv fn scalar_type(prog: swift_ast.Program, ty: str) -> bool {
+    match ty {
+        "Bool" | "Int" | "Double" | "CGFloat" | "Float" | "String" => return true
+        _ => {}
+    }
+    if ty.ends_with("?") { return scalar_type(prog, swift_parser.part(ty, 0, ty.len() - 1)) }
+    if prog.type_index.get_cloned(ty) is .Some(i) { return prog.types[i].kind == "enum" }
+    false
+}
+
+/// Only text, numbers, booleans, enums and lists of them can live in the runtime state.
+priv fn storable_type(prog: swift_ast.Program, ty: str) -> bool {
+    if list_type(ty) is .Some(inner) { return scalar_type(prog, inner) }
+    scalar_type(prog, ty)
+}
+
+priv fn decode(text: str, ty: str) -> swift_ast.Value {
+    if ty.ends_with("?") {
+        if text.is_empty() { return .Nil }
+        return decode(text, swift_parser.part(ty, 0, ty.len() - 1))
+    }
+    if list_type(ty) is .Some(inner) {
+        let items: Vec<swift_ast.Value> = []
+        for raw in list_items(text) { items.push(decode(raw, inner)) }
+        return .Array(move items)
+    }
+    match ty {
+        "Bool" => .Bool(text == "true")
+        "Int" => .Int(std.num.parse_i64(text) ?? 0)
+        "Double" | "CGFloat" | "Float" => .Double(std.num.parse_f64(text) ?? 0.0)
+        "String" => .Text(text.clone())
+        _ => .Case { ty: ty.clone(), name: text.clone(), args: [] }
+    }
+}
+
+priv fn type_of(v: swift_ast.Value) -> str {
+    match v {
+        .Bool(_) => "Bool"
+        .Int(_) => "Int"
+        .Double(_) => "Double"
+        .Text(_) => "String"
+        .Case { ty, .. } => ty.clone()
+        .Array(items) => {
+            let inner = if items.is_empty() { "" } else { type_of(items[0]) }
+            "[$inner]"
+        }
+        .Object { ty, .. } => ty.clone()
+        _ => ""
+    }
+}
+
+/// Applies a declared type: `.home` learns its enum and integer literals become doubles.
+priv fn coerce(prog: swift_ast.Program, move v: swift_ast.Value, ty: str) -> swift_ast.Value {
+    if ty.is_empty() { return v }
+    let bare = if ty.ends_with("?") { swift_parser.part(ty, 0, ty.len() - 1) } else { ty.clone() }
+    if v is .Int(n) && (bare == "Double" || bare == "CGFloat" || bare == "Float") { return .Double(n.to_f64()) }
+    if v is .Case { ty: known, name, args } && known.is_empty() && args.is_empty() {
+        if bare == "Color" { return paint_of(name) }
+        if prog.type_index.contains(bare) { return .Case { ty: move bare, name: name.clone(), args: [] } }
+    }
+    v
+}
+
+/// State keys are the Swift property name in snake case.
+pub fn snake(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if std.text.is_ascii_upper(c) {
+            if i > 0 { out.push("_") }
+            out.push(std.text.from_scalar(std.text.ascii_lower(c).to_u32()))
+        } else if c < 128 {
+            out.push(std.text.from_scalar(c.to_u32()))
+        }
+    }
+    out
+}
+
+priv fn find_func(prog: swift_ast.Program, ty: str, name: str, property: bool) -> Option<(u64, u64)> {
+    let .Some(t) = prog.type_index.get_cloned(ty) else { return .None }
+    for i in 0..prog.types[t].funcs.len() {
+        if prog.types[t].funcs[i].is_property == property && prog.types[t].funcs[i].name == name { return .Some((t, i)) }
+    }
+    .None
+}
+
+pub fn is_view_type(prog: swift_ast.Program, ty: str) -> bool {
+    let .Some(t) = prog.type_index.get_cloned(ty) else { return false }
+    prog.types[t].conforms.contains("View") || prog.types[t].conforms.contains("App") || (prog.types[t].broken && prog.types[t].kind == "struct")
+}
+
+priv fn is_store_type(prog: swift_ast.Program, ty: str) -> bool {
+    let .Some(t) = prog.type_index.get_cloned(ty) else { return false }
+    prog.types[t].kind == "class"
+}
+
+/// Evaluates outside any function: no locals and no `self` leak in.
+priv fn eval_clean(prog: swift_ast.Program, mut m: Machine, e: u64) -> swift_ast.Value {
+    let base = m.base
+    m.base = m.scope.len()
+    m.owners.push(.Nil)
+    let v = eval(prog, mut m, e)
+    m.owners.truncate(m.owners.len() - 1)
+    m.base = base
+    v
+}
+
+pub fn ensure_store(prog: swift_ast.Program, mut m: Machine, ty: str) {
+    for s in m.stores { if s.name == ty { return } }
+    m.stores.push(swift_ast.Field { name: ty.clone(), key: "", ty: ty.clone(), value: .Nil })
+    let slot = m.stores.len() - 1
+    let .Some(t) = prog.type_index.get_cloned(ty) else { return }
+    let pos = prog.types[t].pos
+    let built = make_object(prog, mut m, t, [], pos)
+    m.stores[slot].value = move built
+}
+
+/// Memberwise initializer, with property wrappers wired to state, stores and bindings.
+priv fn make_object(prog: swift_ast.Program, mut m: Machine, t: u64, move args: Vec<swift_ast.Arg>, pos: swift_ast.Pos) -> swift_ast.Value {
+    let ty = prog.types[t].name.clone()
+    let fields: Vec<swift_ast.Field> = []
+    let used: Vec<bool> = Vec.filled(args.len(), false)
+    for p in 0..prog.types[t].props.len() {
+        let prop = prog.types[t].props[p].clone()
+        if prop.is_static { continue }
+        let given: Option<swift_ast.Value> = .None
+        for i in 0..args.len() {
+            if used[i] || given.is_some() { continue }
+            let closure = args[i].label.is_empty() && (prop.ty.contains("->") || prop.ty == "Content")
+            if args[i].label == prop.name || closure {
+                used[i] = true
+                given = .Some(args[i].value.clone())
+            }
+        }
+        if prop.wrapper == "EnvironmentObject" || prop.wrapper == "StateObject" || prop.wrapper == "ObservedObject" {
+            let store = prop.ty.clone()
+            if store.is_empty() && prop.value != swift_ast.NONE { store = show(eval_clean(prog, mut m, prop.value)) }
+            if is_store_type(prog, store) {
+                ensure_store(prog, mut m, store)
+            } else {
+                m.error(prop.pos, "cannot find type '$store' in scope")
+            }
+            fields.push(swift_ast.Field { name: prop.name.clone(), key: "", ty: store.clone(), value: .Store(store.clone()) })
+            continue
+        }
+        if given is .Some(v) {
+            if v is .Binding { key, value } {
+                let inner: swift_ast.Value = if value.is_empty() { .Nil } else { value[0].clone() }
+                fields.push(swift_ast.Field { name: prop.name.clone(), key: key.clone(), ty: prop.ty.clone(), value: move inner })
+                continue
+            }
+            if prop.wrapper != "State" && prop.wrapper != "Published" {
+                fields.push(swift_ast.Field { name: prop.name.clone(), key: "", ty: prop.ty.clone(), value: coerce(prog, v.clone(), prop.ty) })
+                continue
+            }
+        }
+        let value: swift_ast.Value = .Nil
+        if given is .Some(v) {
+            value = coerce(prog, v.clone(), prop.ty)
+        } else if prop.value != swift_ast.NONE {
+            value = coerce(prog, eval_clean(prog, mut m, prop.value), prop.ty)
+        } else if !prop.ty.ends_with("?") {
+            m.error(pos, "missing argument for parameter '${prop.name}' in call to '$ty'")
+        }
+        let key = ""
+        let declared = if prop.ty.is_empty() { type_of(value) } else { prop.ty.clone() }
+        if (prop.wrapper == "State" || prop.wrapper == "Published" || prop.wrapper == "AppStorage") && storable_type(prog, declared) {
+            key = if prop.wrapper == "State" { "$ty${m.ident}.${prop.name}" } else { snake(prop.name) }
+            if m.state.get_cloned(key) is .Some(text) {
+                value = decode(text, declared)
+            } else if prop.wrapper != "State" {
+                m.state.insert(key.clone(), encode(value))
+            }
+        }
+        fields.push(swift_ast.Field { name: prop.name.clone(), key: move key, ty: move declared, value: move value })
+    }
+    for i in 0..args.len() {
+        if !used[i] {
+            let label = if args[i].label.is_empty() { "_" } else { args[i].label.clone() }
+            m.error(pos, "extra argument '$label' in call to '$ty'")
+        }
+    }
+    .Object { ty: move ty, fields: move fields }
+}
+
+/// A field as the running code sees it, including writes made earlier in the same action.
+priv fn Machine.current(mut m: Machine, f: swift_ast.Field) -> swift_ast.Value {
+    if f.key.is_empty() { return f.value.clone() }
+    if m.acting {
+        if f.ty == "String" { m.last_key = f.key.clone() }
+        if m.writes.get_cloned(f.key) is .Some(text) { return decode(text, f.ty) }
+    }
+    f.value.clone()
+}
+
+priv fn field_in(v: swift_ast.Value, name: str) -> Option<swift_ast.Field> {
+    if v is .Object { fields, .. } {
+        for f in fields { if f.name == name { return .Some(f.clone()) } }
+    }
+    .None
+}
+
+/// Finds a stored property on an object or a store.
+priv fn find_field(prog: swift_ast.Program, mut m: Machine, owner: swift_ast.Value, name: str) -> Option<swift_ast.Field> {
+    if owner is .Store(ty) {
+        ensure_store(prog, mut m, ty)
+        for s in m.stores { if s.name == ty { return field_in(s.value, name) } }
+        return .None
+    }
+    field_in(owner, name)
+}
+
+priv fn Machine.self_value(m: Machine) -> swift_ast.Value {
+    if m.owners.is_empty() { return .Nil }
+    m.owners[m.owners.len() - 1].clone()
+}
+
+priv fn self_field(prog: swift_ast.Program, mut m: Machine, name: str) -> Option<swift_ast.Field> {
+    if m.owners.is_empty() { return .None }
+    let top = m.owners.len() - 1
+    if m.owners[top] is .Object { .. } { return field_in(m.owners[top], name) }
+    if m.owners[top] is .Store(_) {
+        let owner = m.owners[top].clone()
+        return find_field(prog, mut m, owner, name)
+    }
+    .None
+}
+
+priv fn Machine.self_type(m: Machine) -> str {
+    if m.owners.is_empty() { return "" }
+    match m.owners[m.owners.len() - 1] {
+        .Object { ty, .. } => ty.clone()
+        .Store(ty) => ty.clone()
+        .Case { ty, .. } => ty.clone()
+        .TypeRef(name) => name.clone()
+        .View(_) => "View"
+        _ => ""
+    }
+}
+
+priv fn Machine.local(m: Machine, name: str) -> Option<u64> {
+    let i = m.scope.len()
+    while i > m.base {
+        i -= 1
+        if m.scope[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Machine.bind(mut m: Machine, name: str, move value: swift_ast.Value) {
+    m.scope.push(swift_ast.Local { name: name.clone(), value: move value })
+}
+
+/// Runs a method or computed property with `owner` as `self`.
+priv fn call_func(prog: swift_ast.Program, mut m: Machine, at: (u64, u64), move args: Vec<swift_ast.Arg>, move owner: swift_ast.Value, pos: swift_ast.Pos) -> swift_ast.Value {
+    let f = prog.types[at.0].funcs[at.1].clone()
+    if m.calls >= MAX_CALLS {
+        m.error(pos, "'${f.name}' recurses too deeply")
+        return .Nil
+    }
+    let bound: Vec<swift_ast.Local> = []
+    let next: u64 = 0
+    for p in f.params {
+        let ok = next < args.len() && (args[next].label == p.label || args[next].label.is_empty() || p.label == "_")
+        if ok {
+            bound.push(swift_ast.Local { name: p.name.clone(), value: coerce(prog, args[next].value.clone(), p.ty) })
+            next += 1
+        } else if p.value != swift_ast.NONE {
+            bound.push(swift_ast.Local { name: p.name.clone(), value: coerce(prog, eval_clean(prog, mut m, p.value), p.ty) })
+        } else {
+            m.error(pos, "missing argument for parameter '${p.label}' in call to '${f.name}'")
+            return .Nil
+        }
+    }
+    if next < args.len() { m.error(pos, "extra argument in call to '${f.name}'") }
+    let base = m.base
+    let depth = m.scope.len()
+    m.base = depth
+    m.calls += 1
+    m.owners.push(move owner)
+    for b in move bound { m.scope.push(move b) }
+    let out: swift_ast.Value = .Nil
+    if f.ret == "some View" || f.ret == "some Scene" {
+        out = group(build(prog, mut m, f.body), pos)
+    } else if exec(prog, mut m, f.body, !f.ret.is_empty()) is .Done(v) {
+        out = coerce(prog, v.clone(), f.ret)
+    }
+    m.owners.truncate(m.owners.len() - 1)
+    m.scope.truncate(depth)
+    m.base = base
+    m.calls -= 1
+    out
+}
+
+priv fn group(move views: Vec<swift_ast.ViewNode>, pos: swift_ast.Pos) -> swift_ast.Value {
+    if views.len() == 1 { return .View(views[0].clone()) }
+    let g = swift_ast.ViewNode.new("Group", pos)
+    g.children = move views
+    .View(move g)
+}
+
+priv fn call_closure(prog: swift_ast.Program, mut m: Machine, f: swift_ast.Value, move args: Vec<swift_ast.Value>, pos: swift_ast.Pos) -> swift_ast.Value {
+    let .Closure { expr, scope, owner } = f else {
+        m.error(pos, "cannot call a value that is not a function")
+        return .Nil
+    }
+    let .Closure { params, body } = prog.exprs[expr].kind else { return .Nil }
+    if m.calls >= MAX_CALLS {
+        m.error(pos, "closure recurses too deeply")
+        return .Nil
+    }
+    let base = m.base
+    let depth = m.scope.len()
+    m.base = depth
+    m.calls += 1
+    m.owners.push(if owner.is_empty() { .Nil } else { owner[0].clone() })
+    for s in scope { m.scope.push(s.clone()) }
+    for i in 0..args.len() {
+        m.bind("$$$i", args[i].clone())
+        if i < params.len() { m.bind(params[i], args[i].clone()) }
+    }
+    let out: swift_ast.Value = .Nil
+    if m.acting || body.len() == 1 {
+        if exec(prog, mut m, body, true) is .Done(v) { out = v.clone() }
+    } else {
+        out = group(build(prog, mut m, body), pos)
+    }
+    m.owners.truncate(m.owners.len() - 1)
+    m.scope.truncate(depth)
+    m.base = base
+    m.calls -= 1
+    out
+}
+
+/// Tests an `if`/`guard` clause list and binds what it unwraps.
+priv fn clauses_hold(prog: swift_ast.Program, mut m: Machine, clauses: Vec<swift_ast.Clause>) -> bool {
+    for c in clauses {
+        let v = eval(prog, mut m, c.expr)
+        if c.bind.is_empty() {
+            if !truthy(mut m, v, prog.exprs[c.expr].pos) { return false }
+        } else {
+            if v is .Nil { return false }
+            m.bind(c.bind, move v)
+        }
+    }
+    true
+}
+
+priv fn truthy(mut m: Machine, v: swift_ast.Value, pos: swift_ast.Pos) -> bool {
+    match v {
+        .Bool(on) => on
+        .Nil => false
+        _ => {
+            m.error(pos, "condition must be a Bool")
+            false
+        }
+    }
+}
+
+priv fn case_matches(prog: swift_ast.Program, mut m: Machine, subject: swift_ast.Value, c: swift_ast.SwitchCase) -> bool {
+    if c.patterns.is_empty() { return true }
+    for p in c.patterns {
+        let want = eval(prog, mut m, p)
+        if equal(subject, want) { return true }
+    }
+    false
+}
+
+/// Runs statements for effect or a returned value. `implicit` returns a lone expression.
+priv fn exec(prog: swift_ast.Program, mut m: Machine, body: Vec<u64>, implicit: bool) -> Flow {
+    let depth = m.scope.len()
+    let out: Flow = .Next
+    for s in body {
+        out = exec_one(prog, mut m, s, implicit && body.len() == 1)
+        if out is .Done(_) { break }
+    }
+    m.scope.truncate(depth)
+    out
+}
+
+priv fn exec_one(prog: swift_ast.Program, mut m: Machine, s: u64, implicit: bool) -> Flow {
+    let pos = prog.stmts[s].pos
+    match prog.stmts[s].kind {
+        .Let { name, ty, value } => {
+            let v = coerce(prog, eval(prog, mut m, value), ty)
+            m.bind(name, move v)
+        }
+        .Assign { op, target, value } => assign(prog, mut m, op, target, value, pos)
+        .If { clauses, yes, no } => {
+            let depth = m.scope.len()
+            let hold = clauses_hold(prog, mut m, clauses)
+            let out = if hold { exec(prog, mut m, yes, implicit) } else { exec(prog, mut m, no, implicit) }
+            m.scope.truncate(depth)
+            return out
+        }
+        .Guard { clauses, otherwise } => {
+            if !clauses_hold(prog, mut m, clauses) {
+                let out = exec(prog, mut m, otherwise, false)
+                return if out is .Done(_) { out } else { .Done(.Nil) }
+            }
+        }
+        .Switch { subject, cases } => {
+            let v = eval(prog, mut m, subject)
+            for c in cases { if case_matches(prog, mut m, v, c) { return exec(prog, mut m, c.body, implicit) } }
+        }
+        .For { name, seq, body } => {
+            let items = eval(prog, mut m, seq)
+            if items is .Array(list) {
+                for item in list {
+                    let depth = m.scope.len()
+                    m.bind(name, item.clone())
+                    let out = exec(prog, mut m, body, false)
+                    m.scope.truncate(depth)
+                    if out is .Done(_) { return out }
+                }
+            } else {
+                m.error(pos, "'for' needs an array or a range")
+            }
+        }
+        .Return(value) => return .Done(if value == swift_ast.NONE { .Nil } else { eval(prog, mut m, value) })
+        .Expr(value) => {
+            let v = eval(prog, mut m, value)
+            if implicit { return .Done(move v) }
+        }
+    }
+    .Next
+}
+
+/// Evaluates a `@ViewBuilder` block into its views.
+pub fn build(prog: swift_ast.Program, mut m: Machine, body: Vec<u64>) -> Vec<swift_ast.ViewNode> {
+    let depth = m.scope.len()
+    let out: Vec<swift_ast.ViewNode> = []
+    for s in body { if !build_one(prog, mut m, s, mut out) { break } }
+    m.scope.truncate(depth)
+    out
+}
+
+/// Answers false once a `return` or a failed `guard` ends the block.
+priv fn build_one(prog: swift_ast.Program, mut m: Machine, s: u64, mut out: Vec<swift_ast.ViewNode>) -> bool {
+    let pos = prog.stmts[s].pos
+    match prog.stmts[s].kind {
+        .Expr(value) => {
+            let v = eval(prog, mut m, value)
+            push_view(mut m, move v, prog.exprs[value].pos, mut out)
+        }
+        .Return(value) => {
+            if value != swift_ast.NONE {
+                let v = eval(prog, mut m, value)
+                push_view(mut m, move v, pos, mut out)
+            }
+            return false
+        }
+        .If { clauses, yes, no } => {
+            let depth = m.scope.len()
+            let hold = clauses_hold(prog, mut m, clauses)
+            for node in build(prog, mut m, if hold { yes } else { no }) { out.push(node.clone()) }
+            m.scope.truncate(depth)
+        }
+        .Switch { subject, cases } => {
+            let v = eval(prog, mut m, subject)
+            for c in cases {
+                if case_matches(prog, mut m, v, c) {
+                    for node in build(prog, mut m, c.body) { out.push(node.clone()) }
+                    break
+                }
+            }
+        }
+        .Guard { clauses, otherwise } => {
+            if !clauses_hold(prog, mut m, clauses) {
+                for node in build(prog, mut m, otherwise) { out.push(node.clone()) }
+                return false
+            }
+        }
+        .For { .. } => m.error(pos, "use ForEach to repeat views inside a view builder")
+        _ => {
+            let _ = exec_one(prog, mut m, s, false)
+        }
+    }
+    true
+}
+
+priv fn push_view(mut m: Machine, move v: swift_ast.Value, pos: swift_ast.Pos, mut out: Vec<swift_ast.ViewNode>) {
+    match v {
+        .View(node) => out.push(node.clone())
+        .Paint { .. } => out.push(paint_view(v, pos))
+        .Array(items) => for item in items { push_view(mut m, item.clone(), pos, mut out) }
+        .Nil => {}
+        .Case { name, .. } => m.error(pos, "'.$name' is not a view")
+        _ => {
+            let ty = type_of(v)
+            m.error(pos, "a value of type '$ty' is not a view")
+        }
+    }
+}
+
+priv fn paint_view(v: swift_ast.Value, pos: swift_ast.Pos) -> swift_ast.ViewNode {
+    let gradient = v is .Paint { css, .. } && css.contains("gradient(")
+    let node = swift_ast.ViewNode.new(if gradient { "Gradient" } else { "Color" }, pos)
+    node.detail = show(v)
+    node.args.push(swift_ast.Arg { label: "fill", value: v.clone() })
+    node
+}
+
+// ---------------------------------------------------------------- writes
+
+priv struct Slot {
+    key: str
+    ty: str
+    value: swift_ast.Value
+}
+
+/// The state entry an assignable expression names.
+priv fn slot_of(prog: swift_ast.Program, mut m: Machine, target: u64) -> Option<Slot> {
+    let found: Option<swift_ast.Field> = .None
+    match prog.exprs[target].kind {
+        .Ident(name) => found = self_field(prog, mut m, name)
+        .Member { base, name, .. } => {
+            let owner = eval(prog, mut m, base)
+            found = find_field(prog, mut m, owner, name)
+        }
+        _ => {}
+    }
+    let .Some(f) = found else { return .None }
+    let value = m.current(f)
+    .Some(Slot { key: f.key.clone(), ty: f.ty.clone(), value: move value })
+}
+
+/// Stores into a local variable or records a state write for the running action.
+priv fn store_into(prog: swift_ast.Program, mut m: Machine, target: u64, move value: swift_ast.Value, pos: swift_ast.Pos) {
+    if prog.exprs[target].kind is .Ident(name) {
+        if m.local(name) is .Some(i) {
+            m.scope[i].value = move value
+            return
+        }
+    }
+    let .Some(slot) = slot_of(prog, mut m, target) else {
+        m.error(pos, "cannot assign to this expression")
+        return
+    }
+    if slot.key.is_empty() {
+        m.error(pos, "cannot assign: only @State, @Binding and @Published values of simple types can change")
+        return
+    }
+    if !m.acting {
+        m.error(pos, "state can only change inside an action")
+        return
+    }
+    m.writes.insert(slot.key.clone(), encode(value))
+}
+
+priv fn assign(prog: swift_ast.Program, mut m: Machine, op: str, target: u64, value: u64, pos: swift_ast.Pos) {
+    let v = eval(prog, mut m, value)
+    if op != "=" {
+        let now = eval(prog, mut m, target)
+        v = arithmetic(mut m, op[..1], now, v, pos)
+    }
+    store_into(prog, mut m, target, move v, pos)
+}
+
+/// `insert`, `remove`, `append`, `toggle` and friends. Answers false for other methods.
+priv fn mutate(prog: swift_ast.Program, mut m: Machine, target: u64, name: str, args: Vec<swift_ast.CallArg>, pos: swift_ast.Pos) -> bool {
+    match name {
+        "toggle" | "insert" | "remove" | "append" | "removeAll" | "removeLast" | "removeFirst" => {}
+        _ => return false
+    }
+    let now = eval(prog, mut m, target)
+    if name == "toggle" {
+        let .Bool(on) = now else { return false }
+        store_into(prog, mut m, target, .Bool(!on), pos)
+        return true
+    }
+    let .Array(items) = now else { return false }
+    let arg: swift_ast.Value = if args.is_empty() { .Nil } else { eval(prog, mut m, args[0].expr) }
+    let kept: Vec<swift_ast.Value> = []
+    match name {
+        "removeAll" => {
+            for item in items {
+                let drop = arg is .Nil || equal(call_closure(prog, mut m, arg, [item.clone()], pos), .Bool(true))
+                if !drop { kept.push(item.clone()) }
+            }
+        }
+        "insert" => {
+            if args.len() > 1 && args[1].label == "at" {
+                let at = to_int(eval(prog, mut m, args[1].expr))
+                let done = false
+                for i in 0..items.len() {
+                    if i.to_i64() == at {
+                        kept.push(arg.clone())
+                        done = true
+                    }
+                    kept.push(items[i].clone())
+                }
+                if !done { kept.push(arg.clone()) }
+            } else {
+                let had = false
+                for item in items {
+                    if equal(item, arg) { had = true }
+                    kept.push(item.clone())
+                }
+                if !had { kept.push(arg.clone()) }
+            }
+        }
+        "append" => {
+            for item in items { kept.push(item.clone()) }
+            kept.push(arg.clone())
+        }
+        "remove" => {
+            let by_index = !args.is_empty() && args[0].label == "at"
+            for i in 0..items.len() {
+                let drop = if by_index { i.to_i64() == to_int(arg) } else { equal(items[i], arg) }
+                if !drop { kept.push(items[i].clone()) }
+            }
+        }
+        "removeLast" => for i in 0..items.len() { if i + 1 < items.len() { kept.push(items[i].clone()) } }
+        "removeFirst" => for i in 0..items.len() { if i > 0 { kept.push(items[i].clone()) } }
+        _ => {}
+    }
+    store_into(prog, mut m, target, .Array(move kept), pos)
+    true
+}
+
+/// Store methods with a dedicated phone action.
+priv fn intent_of(name: str, args: Vec<swift_ast.Arg>) -> str {
+    let arg = if args.is_empty() { "" } else { escape(encode(args[0].value), ";") }
+    match name {
+        "toggleLike" => "like:$arg"
+        "toggleBookmark" => "bookmark:$arg"
+        "toggleFollow" => "follow:$arg"
+        "selectTab" => "tab:$arg"
+        "openStory" => "story:$arg"
+        "closeStory" => "story:"
+        "createPost" => "create_post"
+        "toggleDarkMode" => "toggle_dark"
+        _ => ""
+    }
+}
+
+pub struct Action {
+    pub id: str
+    /// State key of the text the action sends as payload, or empty.
+    pub payload_key: str
+}
+
+/// Runs an action body symbolically and turns its state writes into an action id.
+priv fn compile_action(prog: swift_ast.Program, mut m: Machine, value: u64) -> Action {
+    let acting = m.acting
+    let writes = std.mem.replace(mut m.writes, Map.new())
+    let intents = std.mem.take(mut m.intents)
+    let logs = std.mem.take(mut m.logs)
+    m.acting = true
+    m.last_key = ""
+    match prog.exprs[value].kind {
+        .Closure { body, .. } => {
+            let _ = exec(prog, mut m, body, false)
+        }
+        _ => {
+            let f = eval(prog, mut m, value)
+            let pos = prog.exprs[value].pos
+            if !(f is .Nil) { let _ = call_closure(prog, mut m, f, [], pos) }
+        }
+    }
+    let out = Action { id: action_id(m), payload_key: "" }
+    if out.id == "create_post" { out.payload_key = m.last_key.clone() }
+    m.acting = acting
+    m.writes = move writes
+    m.intents = move intents
+    m.logs = move logs
+    out
+}
+
+/// Prefers the named action when dispatching it reproduces what the Swift body wrote.
+priv fn action_id(m: Machine) -> str {
+    let parts: Vec<str> = []
+    if !m.intents.is_empty() {
+        let joined = std.text.join(m.intents, ";")
+        let sim = m.state.clone()
+        let _ = dispatch_action(joined, read(m.state, m.last_key), mut sim)
+        let same = true
+        for key in m.writes.keys() { if read(sim, key) != read(m.writes, key) { same = false } }
+        if same { parts.push(move joined) }
+    }
+    if parts.is_empty() {
+        for key in m.writes.keys() {
+            let value = read(m.writes, key)
+            if key == "active_tab" {
+                parts.push("tab:${escape(value, ";")}")
+            } else if key == "active_story" && value.is_empty() {
+                parts.push("story:")
+            } else {
+                parts.push("set:${escape(key, ";=")}=${escape(value, ";")}")
+            }
+        }
+    }
+    for line in m.logs { parts.push("log:${escape(line, ";")}") }
+    std.text.join(parts, ";")
+}
+
+// ---------------------------------------------------------------- expressions
+
+pub fn eval(prog: swift_ast.Program, mut m: Machine, e: u64) -> swift_ast.Value {
+    m.steps += 1
+    let pos = prog.exprs[e].pos
+    if m.steps > MAX_STEPS {
+        if m.steps == MAX_STEPS + 1 { m.error(pos, "this project takes too long to evaluate") }
+        return .Nil
+    }
+    match prog.exprs[e].kind {
+        .Nil => .Nil
+        .Bool(on) => .Bool(on)
+        .Int(n) => .Int(n)
+        .Double(n) => .Double(n)
+        .Text(parts) => {
+            let out = ""
+            for part in parts {
+                match part {
+                    .Lit(text) => out.push(text)
+                    .Hole(expr) => out.push(show(eval(prog, mut m, expr)))
+                }
+            }
+            .Text(move out)
+        }
+        .Ident(name) => eval_ident(prog, mut m, name, pos)
+        .Binding(name) => eval_binding(prog, mut m, name, pos)
+        .Implicit(name) => .Case { ty: "", name: name.clone(), args: [] }
+        .Member { base, name, .. } => eval_member(prog, mut m, e, base, name)
+        .Call { callee, args } => eval_call(prog, mut m, e, callee, args)
+        .Index { base, at } => {
+            let list = eval(prog, mut m, base)
+            let i = to_int(eval(prog, mut m, at))
+            if list is .Array(items) {
+                if i >= 0 && i.to_u64() < items.len() { return items[i.to_u64()].clone() }
+                let n = items.len()
+                m.error(pos, "index $i is out of range for $n items")
+                return .Nil
+            }
+            m.error(pos, "only arrays support subscripts")
+            .Nil
+        }
+        .Array(items) => {
+            let out: Vec<swift_ast.Value> = []
+            for item in items { out.push(eval(prog, mut m, item)) }
+            .Array(move out)
+        }
+        .Closure { .. } => {
+            let seen: Vec<swift_ast.Local> = []
+            for i in m.base..m.scope.len() { seen.push(m.scope[i].clone()) }
+            .Closure { expr: e, scope: move seen, owner: [m.self_value()] }
+        }
+        .Unary { op, rhs } => {
+            let v = eval(prog, mut m, rhs)
+            if op == "!" { return .Bool(!truthy(mut m, v, pos)) }
+            if op == "-" {
+                if v is .Double(n) { return .Double(0.0 - n) }
+                return arithmetic(mut m, "-", .Int(0), v, pos)
+            }
+            v
+        }
+        .Binary { op, lhs, rhs } => eval_binary(prog, mut m, op, lhs, rhs, pos)
+        .Ternary { cond, yes, no } => {
+            let c = eval(prog, mut m, cond)
+            if truthy(mut m, c, pos) { eval(prog, mut m, yes) } else { eval(prog, mut m, no) }
+        }
+        .KeyPath(path) => .Text(path.clone())
+        .Unwrap(base) => {
+            let v = eval(prog, mut m, base)
+            if v is .Nil { m.error(pos, "unexpectedly found nil while unwrapping an optional") }
+            v
+        }
+    }
+}
+
+priv fn is_framework_type(name: str) -> bool {
+    match name {
+        "Color" | "Font" | "UIColor" | "Gradient" | "Alignment" | "UnitPoint" | "Axis" | "Edge" | "Image" | "Text" | "Int" | "Double" | "CGFloat" | "String" | "Date" | "Bool" => true
+        _ => false
+    }
+}
+
+priv fn eval_ident(prog: swift_ast.Program, mut m: Machine, name: str, pos: swift_ast.Pos) -> swift_ast.Value {
+    if m.local(name) is .Some(i) { return m.scope[i].value.clone() }
+    if name == "self" { return m.self_value() }
+    if self_field(prog, mut m, name) is .Some(f) { return m.current(f) }
+    let ty = m.self_type()
+    if find_func(prog, ty, name, true) is .Some(at) {
+        let owner = m.self_value()
+        return call_func(prog, mut m, at, [], move owner, pos)
+    }
+    if static_member(prog, mut m, ty, name) is .Some(v) { return v.clone() }
+    if name == "rawValue" {
+        let owner = m.self_value()
+        if owner is .Case { ty: enum_ty, name: case_name, .. } { return raw_value(prog, mut m, enum_ty, case_name) }
+    }
+    if prog.type_index.contains(name) || is_framework_type(name) { return .TypeRef(name.clone()) }
+    for g in prog.globals {
+        if g.name == name { return coerce(prog, eval_clean(prog, mut m, g.value), g.ty) }
+    }
+    m.error(pos, "cannot find '$name' in scope")
+    .Nil
+}
+
+priv fn eval_binding(prog: swift_ast.Program, mut m: Machine, name: str, pos: swift_ast.Pos) -> swift_ast.Value {
+    if m.local("$$$name") is .Some(i) { return m.scope[i].value.clone() }
+    if self_field(prog, mut m, name) is .Some(f) {
+        if f.value is .Store(_) { return f.value.clone() }
+        if !f.key.is_empty() {
+            let now = m.current(f)
+            return .Binding { key: f.key.clone(), value: [move now] }
+        }
+    }
+    m.error(pos, "cannot find a bindable value named '$name'")
+    .Nil
+}
+
+priv fn static_member(prog: swift_ast.Program, mut m: Machine, ty: str, name: str) -> Option<swift_ast.Value> {
+    let .Some(t) = prog.type_index.get_cloned(ty) else { return .None }
+    for c in prog.types[t].cases {
+        if c.name == name { return .Some(.Case { ty: ty.clone(), name: name.clone(), args: [] }) }
+    }
+    for p in prog.types[t].props {
+        if p.is_static && p.name == name { return .Some(coerce(prog, eval_clean(prog, mut m, p.value), p.ty)) }
+    }
+    if name == "allCases" {
+        let all: Vec<swift_ast.Value> = []
+        for c in prog.types[t].cases { all.push(.Case { ty: ty.clone(), name: c.name.clone(), args: [] }) }
+        return .Some(.Array(move all))
+    }
+    if find_func(prog, ty, name, true) is .Some(at) {
+        if prog.types[at.0].funcs[at.1].is_static {
+            return .Some(call_func(prog, mut m, at, [], .TypeRef(ty.clone()), prog.types[t].pos))
+        }
+    }
+    .None
+}
+
+priv fn eval_member(prog: swift_ast.Program, mut m: Machine, e: u64, base: u64, name: str) -> swift_ast.Value {
+    let pos = prog.exprs[e].pos
+    let owner = eval(prog, mut m, base)
+    if owner is .Nil { return .Nil }
+    if prog.exprs[base].kind is .Binding(_) && owner is .Store(_) {
+        if find_field(prog, mut m, owner, name) is .Some(f) {
+            let now = m.current(f)
+            return .Binding { key: f.key.clone(), value: [move now] }
+        }
+    }
+    if find_field(prog, mut m, owner, name) is .Some(f) { return m.current(f) }
+    let ty = match owner {
+        .Object { ty, .. } => ty.clone()
+        .Store(ty) => ty.clone()
+        .Case { ty, .. } => ty.clone()
+        .View(_) => "View"
+        _ => ""
+    }
+    if find_func(prog, ty, name, true) is .Some(at) { return call_func(prog, mut m, at, [], move owner, pos) }
+    match owner {
+        .TypeRef(tname) => {
+            if static_member(prog, mut m, tname, name) is .Some(v) { return v.clone() }
+            if tname == "Color" || tname == "UIColor" {
+                let css = color_css(name)
+                if css.is_empty() { m.error(pos, "type '$tname' has no member '$name'") }
+                return .Paint { css: move css, name: name.clone() }
+            }
+            if tname == "CGFloat" || tname == "Double" { if name == "infinity" { return .Case { ty: "", name: "infinity", args: [] } } }
+            if prog.type_index.contains(tname) {
+                m.error(pos, "type '$tname' has no member '$name'")
+                return .Nil
+            }
+            return .Case { ty: "", name: name.clone(), args: [] }
+        }
+        .Case { ty: enum_ty, name: case_name, .. } => {
+            if name == "rawValue" { return raw_value(prog, mut m, enum_ty, case_name) }
+        }
+        .Text(s) => {
+            if name == "count" { return .Int(s.char_count().to_i64()) }
+            if name == "isEmpty" { return .Bool(s.is_empty()) }
+            if name == "capitalized" { return .Text(capitalize(s)) }
+        }
+        .Array(items) => match name {
+            "count" => return .Int(items.len().to_i64())
+            "isEmpty" => return .Bool(items.is_empty())
+            "first" => return if items.is_empty() { .Nil } else { items[0].clone() }
+            "last" => return if items.is_empty() { .Nil } else { items[items.len() - 1].clone() }
+            "indices" => return int_range(0, items.len().to_i64())
+            _ => {}
+        }
+        .Paint { .. } => if name == "gradient" { return owner }
+        .Binding { value, .. } => if name == "wrappedValue" && !value.is_empty() { return value[0].clone() }
+        _ => {}
+    }
+    let shown = if ty.is_empty() { type_of(owner) } else { ty.clone() }
+    m.error(pos, "value of type '$shown' has no member '$name'")
+    .Nil
+}
+
+priv fn raw_value(prog: swift_ast.Program, mut m: Machine, ty: str, name: str) -> swift_ast.Value {
+    if prog.type_index.get_cloned(ty) is .Some(t) {
+        for c in prog.types[t].cases {
+            if c.name == name && c.raw != swift_ast.NONE { return eval_clean(prog, mut m, c.raw) }
+        }
+    }
+    .Text(name.clone())
+}
+
+priv fn capitalize(s: str) -> str {
+    let out = ""
+    if s.is_empty() || s.byte(0) >= 128 {
+        out.push(s)
+        return out
+    }
+    out.push(std.text.upper(s[0..1]))
+    out.push(s[1..])
+    out
+}
+
+pub fn int_range(lo: i64, hi: i64) -> swift_ast.Value {
+    let out: Vec<swift_ast.Value> = []
+    let i = lo
+    while i < hi && out.len().to_i64() < MAX_ITEMS {
+        out.push(.Int(i))
+        i += 1
+    }
+    .Array(move out)
+}
+
+pub fn to_int(v: swift_ast.Value) -> i64 {
+    match v {
+        .Int(n) => n
+        .Double(n) => n.to_i64()
+        .Text(s) => std.num.parse_i64(s) ?? 0
+        _ => 0
+    }
+}
+
+pub fn to_num(v: swift_ast.Value) -> f64 {
+    match v {
+        .Int(n) => n.to_f64()
+        .Double(n) => n
+        .Text(s) => std.num.parse_f64(s) ?? 0.0
+        _ => 0.0
+    }
+}
+
+pub fn equal(a: swift_ast.Value, b: swift_ast.Value) -> bool {
+    match a {
+        .Nil => b is .Nil || (b is .Case { name, .. } && name == "none")
+        .Bool(x) => b is .Bool(y) && x == y
+        .Int(_) | .Double(_) => (b is .Int(_) || b is .Double(_)) && to_num(a) == to_num(b)
+        .Text(x) => b is .Text(y) && x == y
+        .Case { name: x, .. } => b is .Case { name: y, .. } && x == y
+        .Array(xs) => {
+            let .Array(ys) = b else { return false }
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() { if !equal(xs[i], ys[i]) { return false } }
+            true
+        }
+        .Object { ty: x, fields: fx } => {
+            let .Object { ty: y, fields: fy } = b else { return false }
+            if x != y || fx.len() != fy.len() { return false }
+            for i in 0..fx.len() { if !equal(fx[i].value, fy[i].value) { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn eval_binary(prog: swift_ast.Program, mut m: Machine, op: str, lhs: u64, rhs: u64, pos: swift_ast.Pos) -> swift_ast.Value {
+    let a = eval(prog, mut m, lhs)
+    match op {
+        "&&" => {
+            if !truthy(mut m, a, pos) { return .Bool(false) }
+            let b = eval(prog, mut m, rhs)
+            return .Bool(truthy(mut m, b, pos))
+        }
+        "||" => {
+            if truthy(mut m, a, pos) { return .Bool(true) }
+            let b = eval(prog, mut m, rhs)
+            return .Bool(truthy(mut m, b, pos))
+        }
+        "??" => return if a is .Nil { eval(prog, mut m, rhs) } else { a }
+        _ => {}
+    }
+    let b = eval(prog, mut m, rhs)
+    match op {
+        "==" | "===" => .Bool(equal(a, b))
+        "!=" => .Bool(!equal(a, b))
+        "<" => .Bool(less(a, b))
+        ">" => .Bool(less(b, a))
+        "<=" => .Bool(!less(b, a))
+        ">=" => .Bool(!less(a, b))
+        "..<" => int_range(to_int(a), to_int(b))
+        "..." => if to_int(b) < std.i64.MAX { int_range(to_int(a), to_int(b) + 1) } else { .Array([]) }
+        _ => arithmetic(mut m, op, a, b, pos)
+    }
+}
+
+priv fn less(a: swift_ast.Value, b: swift_ast.Value) -> bool {
+    if a is .Text(x) && b is .Text(y) { return x < y }
+    to_num(a) < to_num(b)
+}
+
+priv fn arithmetic(mut m: Machine, op: str, a: swift_ast.Value, b: swift_ast.Value, pos: swift_ast.Pos) -> swift_ast.Value {
+    if a is .Int(x) && b is .Int(y) {
+        let r: Option<i64> = match op {
+            "+" => (try x.checked_add(y)).ok()
+            "-" => (try x.checked_sub(y)).ok()
+            "*" => (try x.checked_mul(y)).ok()
+            "/" => (try x.checked_div(y)).ok()
+            _ => (try x.checked_rem(y)).ok()
+        }
+        if r is .Some(n) { return .Int(n) }
+        m.error(pos, if y == 0 { "division by zero" } else { "arithmetic overflow" })
+        return .Int(0)
+    }
+    if (a is .Int(_) || a is .Double(_)) && (b is .Int(_) || b is .Double(_)) {
+        let x = to_num(a)
+        let y = to_num(b)
+        return .Double(match op {
+            "+" => x + y
+            "-" => x - y
+            "*" => x * y
+            "/" => if y == 0.0 { 0.0 } else { x / y }
+            _ => if y == 0.0 { 0.0 } else { x - (x / y).trunc() * y }
+        })
+    }
+    if op == "+" {
+        if a is .Text(x) && b is .Text(y) { return .Text("$x$y") }
+        if a is .Array(xs) && b is .Array(ys) {
+            let out: Vec<swift_ast.Value> = []
+            for x in xs { out.push(x.clone()) }
+            for y in ys { out.push(y.clone()) }
+            return .Array(move out)
+        }
+        if a is .View(x) && b is .View(y) {
+            let node = swift_ast.ViewNode.new("Text", x.pos)
+            node.detail = "${x.detail}${y.detail}"
+            if x.name == "Text" && !x.children.is_empty() && x.modifiers.is_empty() {
+                for c in x.children { node.children.push(c.clone()) }
+            } else {
+                node.children.push(x.clone())
+            }
+            node.children.push(y.clone())
+            return .View(move node)
+        }
+    }
+    let left = type_of(a)
+    let right = type_of(b)
+    m.error(pos, "operator '$op' cannot combine '$left' and '$right'")
+    .Nil
+}
+
+// ---------------------------------------------------------------- calls
+
+priv fn eval_args(prog: swift_ast.Program, mut m: Machine, args: Vec<swift_ast.CallArg>) -> Vec<swift_ast.Arg> {
+    let out: Vec<swift_ast.Arg> = []
+    for a in args { out.push(swift_ast.Arg { label: a.label.clone(), value: eval(prog, mut m, a.expr) }) }
+    out
+}
+
+priv fn eval_call(prog: swift_ast.Program, mut m: Machine, e: u64, callee: u64, args: Vec<swift_ast.CallArg>) -> swift_ast.Value {
+    let pos = prog.exprs[e].pos
+    match prog.exprs[callee].kind {
+        .Implicit(name) => {
+            let vals = eval_args(prog, mut m, args)
+            .Case { ty: "", name: name.clone(), args: move vals }
+        }
+        .Ident(name) => call_name(prog, mut m, name, args, pos)
+        .Member { base, name, dot } => {
+            if prog.exprs[base].kind is .Ident(outer) && outer == "Gradient" && name == "Stop" {
+                let vals = eval_args(prog, mut m, args)
+                return .Case { ty: "", name: "init", args: move vals }
+            }
+            if mutate(prog, mut m, base, name, args, pos) { return .Nil }
+            let owner = eval(prog, mut m, base)
+            let source = swift_ast.Span { from: dot, to: prog.exprs[e].span.to }
+            call_method(prog, mut m, move owner, name, args, prog.exprs[callee].pos, source)
+        }
+        _ => {
+            let f = eval(prog, mut m, callee)
+            let vals: Vec<swift_ast.Value> = []
+            for a in args { vals.push(eval(prog, mut m, a.expr)) }
+            call_closure(prog, mut m, f, move vals, pos)
+        }
+    }
+}
+
+priv fn call_name(prog: swift_ast.Program, mut m: Machine, name: str, args: Vec<swift_ast.CallArg>, pos: swift_ast.Pos) -> swift_ast.Value {
+    let fun: Option<swift_ast.Value> = .None
+    if m.local(name) is .Some(i) {
+        fun = .Some(m.scope[i].value.clone())
+    } else if self_field(prog, mut m, name) is .Some(f) {
+        fun = .Some(f.value.clone())
+    }
+    if fun is .Some(f) {
+        if f is .Nil { return .Nil }
+        let vals: Vec<swift_ast.Value> = []
+        for a in args { vals.push(eval(prog, mut m, a.expr)) }
+        return call_closure(prog, mut m, f, move vals, pos)
+    }
+    let ty = m.self_type()
+    if find_func(prog, ty, name, false) is .Some(at) {
+        let vals = eval_args(prog, mut m, args)
+        let owner = m.self_value()
+        return call_func(prog, mut m, at, move vals, move owner, pos)
+    }
+    if prog.type_index.get_cloned(name) is .Some(t) {
+        if prog.types[t].kind != "extension" { return construct(prog, mut m, t, args, pos) }
+    }
+    if call_builtin(prog, mut m, name, args, pos) is .Some(v) { return v.clone() }
+    if builtin_view(prog, mut m, name, args, pos) is .Some(node) { return .View(node.clone()) }
+    m.error(pos, "cannot find '$name' in scope")
+    let missing = swift_ast.ViewNode.new("Unavailable", pos)
+    missing.detail = "$name is not defined"
+    .View(move missing)
+}
+
+priv fn construct(prog: swift_ast.Program, mut m: Machine, t: u64, args: Vec<swift_ast.CallArg>, pos: swift_ast.Pos) -> swift_ast.Value {
+    let name = prog.types[t].name.clone()
+    if prog.types[t].kind == "class" {
+        ensure_store(prog, mut m, name)
+        return .Store(move name)
+    }
+    if is_view_type(prog, name) && find_func(prog, name, "body", true).is_none() {
+        if !prog.types[t].broken { m.error(prog.types[t].pos, "type '$name' does not conform to 'View': it has no body") }
+        let broken = swift_ast.ViewNode.new("Unavailable", pos)
+        broken.detail = "$name has a syntax error"
+        return .View(move broken)
+    }
+    let vals = eval_args(prog, mut m, args)
+    let object = make_object(prog, mut m, t, move vals, pos)
+    if find_func(prog, name, "body", true) is .Some(at) {
+        let node = swift_ast.ViewNode.new(name, pos)
+        node.custom = true
+        let inner = call_func(prog, mut m, at, [], move object, pos)
+        push_view(mut m, move inner, pos, mut node.children)
+        return .View(move node)
+    }
+    object
+}
+
+priv fn call_builtin(prog: swift_ast.Program, mut m: Machine, name: str, args: Vec<swift_ast.CallArg>, pos: swift_ast.Pos) -> Option<swift_ast.Value> {
+    match name {
+        "withAnimation" => {
+            for a in args {
+                if prog.exprs[a.expr].kind is .Closure { body, .. } { let _ = exec(prog, mut m, body, false) }
+            }
+            return .Some(.Nil)
+        }
+        "Int" | "Double" | "CGFloat" | "String" | "Array" | "Set" | "min" | "max" | "abs" | "print" | "Color" | "LinearGradient" | "AngularGradient" | "RadialGradient" | "Gradient" | "GridItem" => {}
+        _ => return .None
+    }
+    let vals = eval_args(prog, mut m, args)
+    let first: swift_ast.Value = if vals.is_empty() { .Nil } else { vals[0].value.clone() }
+    .Some(match name {
+        "Int" => .Int(to_int(first))
+        "Double" | "CGFloat" => .Double(to_num(first))
+        "String" => .Text(show(first))
+        "Array" | "Set" => {
+            if vals.len() == 2 && vals[0].label == "repeating" {
+                let out: Vec<swift_ast.Value> = []
+                for _ in 0..std.num.clamp(to_int(vals[1].value), 0, MAX_ITEMS) { out.push(first.clone()) }
+                .Array(move out)
+            } else if first is .Array(_) {
+                first
+            } else {
+                .Array([])
+            }
+        }
+        "min" | "max" => {
+            if vals.len() < 2 { return .Some(first) }
+            let second = vals[1].value.clone()
+            if less(second, first) == (name == "min") { second } else { first }
+        }
+        "abs" => if to_num(first) < 0.0 { arithmetic(mut m, "-", .Int(0), first, pos) } else { first }
+        "print" => {
+            if m.acting { m.logs.push(show(first)) }
+            .Nil
+        }
+        "Color" => make_color(mut m, vals, pos)
+        "Gradient" => if first is .Array(_) { first } else { .Array([]) }
+        "GridItem" => .Case { ty: "GridItem", name: "item", args: vals.clone() }
+        _ => make_gradient(name, vals)
+    })
+}
+
+/// Methods on plain values: strings, numbers, arrays, colors.
+priv fn call_method(prog: swift_ast.Program, mut m: Machine, move owner: swift_ast.Value, name: str, args: Vec<swift_ast.CallArg>, pos: swift_ast.Pos, source: swift_ast.Span) -> swift_ast.Value {
+    if owner is .Nil { return .Nil }
+    let ty = match owner {
+        .Object { ty, .. } => ty.clone()
+        .Store(ty) => ty.clone()
+        .Case { ty, .. } => ty.clone()
+        .TypeRef(tname) => tname.clone()
+        .View(_) => "View"
+        _ => ""
+    }
+    if find_func(prog, ty, name, false) is .Some(at) {
+        let vals = eval_args(prog, mut m, args)
+        if m.acting && owner is .Store(_) {
+            let intent = intent_of(name, vals)
+            if !intent.is_empty() { m.intents.push(move intent) }
+        }
+        return call_func(prog, mut m, at, move vals, move owner, pos)
+    }
+    if find_field(prog, mut m, owner, name) is .Some(f) {
+        let vals: Vec<swift_ast.Value> = []
+        for a in args { vals.push(eval(prog, mut m, a.expr)) }
+        return call_closure(prog, mut m, f.value, move vals, pos)
+    }
+    if owner is .View(node) { return modify(prog, mut m, node.clone(), name, args, pos, source) }
+    let vals = eval_args(prog, mut m, args)
+    let first: swift_ast.Value = if vals.is_empty() { .Nil } else { vals[0].value.clone() }
+    match owner {
+        .Paint { css, name: paint } => match name {
+            "opacity" => {
+                let pct = to_num(first) * 100.0
+                return .Paint { css: "color-mix(in srgb, $css $pct%, transparent)", name: paint.clone() }
+            }
+            "ignoresSafeArea" | "frame" | "clipShape" | "overlay" | "padding" | "cornerRadius" | "background" | "edgesIgnoringSafeArea" => return modify(prog, mut m, paint_view(owner, pos), name, args, pos, source)
+            _ => {}
+        }
+        .TypeRef(_) => return .Case { ty: "", name: name.clone(), args: move vals }
+        .Case { ty: cty, name: cname, args: cargs } => {
+            let more = cargs.clone()
+            more.push(swift_ast.Arg { label: name.clone(), value: move first })
+            return .Case { ty: cty.clone(), name: cname.clone(), args: move more }
+        }
+        .Text(s) => match name {
+            "uppercased" => return .Text(std.text.upper(s))
+            "lowercased" => return .Text(std.text.lower(s))
+            "hasPrefix" => return .Bool(s.starts_with(show(first)))
+            "hasSuffix" => return .Bool(s.ends_with(show(first)))
+            "contains" => return .Bool(s.contains(show(first)))
+            "trimmingCharacters" => return .Text(s.trim())
+            _ => {}
+        }
+        .Int(_) | .Double(_) => {
+            if name == "formatted" { return .Text(grouped(to_int(owner))) }
+            if name == "rounded" { return .Double(to_num(owner).round()) }
+            if name == "isMultiple" { return .Bool(to_int(first) != 0 && to_int(owner) % to_int(first) == 0) }
+        }
+        .Array(items) => if list_method(prog, mut m, items, name, vals, pos) is .Some(v) { return v.clone() }
+        _ => {}
+    }
+    let shown = if ty.is_empty() { type_of(owner) } else { ty.clone() }
+    m.error(pos, "value of type '$shown' has no member '$name'")
+    .Nil
+}
+
+priv fn list_method(prog: swift_ast.Program, mut m: Machine, items: Vec<swift_ast.Value>, name: str, vals: Vec<swift_ast.Arg>, pos: swift_ast.Pos) -> Option<swift_ast.Value> {
+    let first: swift_ast.Value = if vals.is_empty() { .Nil } else { vals[0].value.clone() }
+    match name {
+        "contains" => {
+            for item in items {
+                let hit = if first is .Closure { .. } { equal(call_closure(prog, mut m, first, [item.clone()], pos), .Bool(true)) } else { equal(item, first) }
+                if hit { return .Some(.Bool(true)) }
+            }
+            .Some(.Bool(false))
+        }
+        "map" => {
+            let out: Vec<swift_ast.Value> = []
+            for item in items { out.push(call_closure(prog, mut m, first, [item.clone()], pos)) }
+            .Some(.Array(move out))
+        }
+        "filter" | "first" => {
+            let out: Vec<swift_ast.Value> = []
+            for item in items {
+                if equal(call_closure(prog, mut m, first, [item.clone()], pos), .Bool(true)) {
+                    if name == "first" { return .Some(item.clone()) }
+                    out.push(item.clone())
+                }
+            }
+            .Some(if name == "first" { .Nil } else { .Array(move out) })
+        }
+        "prefix" | "dropFirst" => {
+            let n = if vals.is_empty() { 1 } else { to_int(first) }
+            let out: Vec<swift_ast.Value> = []
+            for i in 0..items.len() { if (i.to_i64() < n) == (name == "prefix") { out.push(items[i].clone()) } }
+            .Some(.Array(move out))
+        }
+        "reversed" => {
+            let out: Vec<swift_ast.Value> = []
+            for item in items { out.push(item.clone()) }
+            out.reverse()
+            .Some(.Array(move out))
+        }
+        "joined" => {
+            let parts: Vec<str> = []
+            for item in items { parts.push(show(item)) }
+            .Some(.Text(std.text.join(parts, if first is .Nil { "" } else { show(first) })))
+        }
+        _ => .None
+    }
+}
+
+/// `18421` as `18,421`.
+pub fn grouped(n: i64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        let left = digits.len() - i
+        if i > 0 && left % 3 == 0 && digits.byte(i - 1) != '-' { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+// ---------------------------------------------------------------- paint
+
+/// CSS for a SwiftUI system color, or empty when the name is unknown.
+pub fn color_css(name: str) -> str {
+    match name {
+        "primary" | "label" => "var(--label)"
+        "secondary" | "secondaryLabel" => "var(--label-2)"
+        "tertiary" | "tertiaryLabel" => "var(--label-3)"
+        "accentColor" | "tint" => "var(--tint)"
+        "systemBackground" | "background" => "var(--bg)"
+        "secondarySystemBackground" | "systemGray6" => "var(--bg-2)"
+        "tertiarySystemBackground" => "var(--bg-3)"
+        "systemGray5" => "var(--gray-5)"
+        "systemGray4" => "var(--gray-4)"
+        "systemGray3" => "var(--gray-3)"
+        "separator" => "var(--separator)"
+        "white" => "#fff"
+        "black" => "#000"
+        "clear" => "transparent"
+        "gray" | "systemGray" | "systemGray2" => "#8e8e93"
+        "red" | "systemRed" => "#ff3b30"
+        "orange" | "systemOrange" => "#ff9500"
+        "yellow" | "systemYellow" => "#ffcc00"
+        "green" | "systemGreen" => "#34c759"
+        "mint" => "#00c7be"
+        "teal" => "#30b0c7"
+        "cyan" => "#32ade6"
+        "blue" | "systemBlue" => "#007aff"
+        "indigo" => "#5856d6"
+        "purple" | "systemPurple" => "#af52de"
+        "pink" | "systemPink" => "#ff2d55"
+        "brown" => "#a2845e"
+        "ultraThinMaterial" | "thinMaterial" | "regularMaterial" | "thickMaterial" | "bar" => "var(--material)"
+        _ => ""
+    }
+}
+
+priv fn paint_of(name: str) -> swift_ast.Value {
+    .Paint { css: color_css(name), name: name.clone() }
+}
+
+/// CSS for any value used where SwiftUI takes a ShapeStyle.
+pub fn paint_css(v: swift_ast.Value) -> str {
+    match v {
+        .Paint { css, .. } => css.clone()
+        .Case { name, args, .. } => {
+            let css = color_css(name)
+            for a in args {
+                if a.label == "opacity" {
+                    let pct = to_num(a.value) * 100.0
+                    css = "color-mix(in srgb, $css $pct%, transparent)"
+                }
+            }
+            css
+        }
+        _ => ""
+    }
+}
+
+priv fn channel(v: swift_ast.Value) -> i64 {
+    (std.f64.clamp(to_num(v), 0.0, 1.0) * 255.0).round().to_i64()
+}
+
+priv fn make_color(mut m: Machine, args: Vec<swift_ast.Arg>, pos: swift_ast.Pos) -> swift_ast.Value {
+    let r: i64 = 0
+    let g: i64 = 0
+    let b: i64 = 0
+    let alpha = 1.0
+    let rgb = false
+    for a in args {
+        match a.label {
+            "red" => {
+                r = channel(a.value)
+                rgb = true
+            }
+            "green" => g = channel(a.value)
+            "blue" => b = channel(a.value)
+            "white" => {
+                r = channel(a.value)
+                g = r
+                b = r
+                rgb = true
+            }
+            "opacity" => alpha = std.f64.clamp(to_num(a.value), 0.0, 1.0)
+            _ => {
+                let css = paint_css(a.value)
+                if !css.is_empty() { return .Paint { css: move css, name: show(a.value) } }
+            }
+        }
+    }
+    if !rgb { m.error(pos, "unsupported Color initializer") }
+    .Paint { css: "rgba($r,$g,$b,$alpha)", name: "Color" }
+}
+
+priv fn corner(v: str) -> str {
+    match v {
+        "top" => "top"
+        "bottom" => "bottom"
+        "leading" => "left"
+        "trailing" => "right"
+        "topLeading" => "top left"
+        "topTrailing" => "top right"
+        "bottomLeading" => "bottom left"
+        "bottomTrailing" => "bottom right"
+        _ => "center"
+    }
+}
+
+priv fn make_gradient(kind: str, args: Vec<swift_ast.Arg>) -> swift_ast.Value {
+    let stops: Vec<str> = []
+    let to = "bottom"
+    let center = "center"
+    for a in args {
+        if a.value is .Array(items) {
+            for item in items {
+                if item is .Case { name, args: stop, .. } && name == "init" {
+                    let css = ""
+                    let at = 0.0
+                    for s in stop { if s.label == "color" { css = paint_css(s.value) } else { at = to_num(s.value) * 100.0 } }
+                    stops.push("$css $at%")
+                } else {
+                    stops.push(paint_css(item))
+                }
+            }
+        }
+        if a.label == "endPoint" { to = corner(show(a.value)) }
+        if a.label == "center" { center = corner(show(a.value)) }
+    }
+    let list = std.text.join(stops, ", ")
+    let css = match kind {
+        "AngularGradient" => "conic-gradient(at $center, $list)"
+        "RadialGradient" => "radial-gradient(circle at $center, $list)"
+        _ => "linear-gradient(to $to, $list)"
+    }
+    .Paint { css: move css, name: kind.clone() }
+}
+
+// ---------------------------------------------------------------- views
+
+priv fn is_container(name: str) -> bool {
+    match name {
+        "VStack" | "HStack" | "ZStack" | "LazyVStack" | "LazyHStack" | "ScrollView" | "List" | "Group" | "Section" | "Form" | "LazyVGrid" | "NavigationStack" | "NavigationView" | "WindowGroup" => true
+        _ => false
+    }
+}
+
+/// Views built into SwiftUI. Answers `.None` for a name it does not know.
+priv fn builtin_view(prog: swift_ast.Program, mut m: Machine, name: str, args: Vec<swift_ast.CallArg>, pos: swift_ast.Pos) -> Option<swift_ast.ViewNode> {
+    let node = swift_ast.ViewNode.new(name, pos)
+    if is_container(name) {
+        for a in args {
+            if prog.exprs[a.expr].kind is .Closure { body, .. } {
+                for child in build(prog, mut m, body) { node.children.push(child.clone()) }
+            } else {
+                let v = eval(prog, mut m, a.expr)
+                if v is .Text(s) { node.detail = s.clone() }
+                node.args.push(swift_ast.Arg { label: a.label.clone(), value: move v })
+            }
+        }
+        return .Some(node)
+    }
+    match name {
+        "ForEach" => build_rows(prog, mut m, mut node, args, pos)
+        "Button" => build_button(prog, mut m, mut node, args, pos)
+        "Text" | "Image" | "Label" | "TextField" | "SecureField" | "TextEditor" | "Toggle" => {
+            for a in args {
+                if prog.exprs[a.expr].kind is .Closure { body, .. } {
+                    for child in build(prog, mut m, body) { node.children.push(child.clone()) }
+                    continue
+                }
+                let v = eval(prog, mut m, a.expr)
+                if v is .Binding { key, value } {
+                    node.binds = key.clone()
+                    if value.is_empty() { continue }
+                    if name == "Toggle" {
+                        let flipped = if equal(value[0], .Bool(true)) { "false" } else { "true" }
+                        node.action = if key == "dark_mode" { "toggle_dark" } else { "set:${escape(key, ";=")}=$flipped" }
+                    }
+                    node.args.push(swift_ast.Arg { label: "value", value: value[0].clone() })
+                    continue
+                }
+                if node.detail.is_empty() { node.detail = show(v) }
+                node.args.push(swift_ast.Arg { label: a.label.clone(), value: move v })
+            }
+            if node.args.is_empty() && node.children.is_empty() { m.error(pos, "missing argument in call to '$name'") }
+        }
+        "Spacer" | "Divider" | "Circle" | "Rectangle" | "Capsule" | "Ellipse" | "RoundedRectangle" | "EmptyView" => {
+            node.args = eval_args(prog, mut m, args)
+        }
+        _ => return .None
+    }
+    .Some(node)
+}
+
+priv fn build_rows(prog: swift_ast.Program, mut m: Machine, mut node: swift_ast.ViewNode, args: Vec<swift_ast.CallArg>, pos: swift_ast.Pos) {
+    let items: Vec<swift_ast.Value> = []
+    let path = "id"
+    for a in args {
+        if a.label == "id" {
+            path = show(eval(prog, mut m, a.expr))
+            continue
+        }
+        if prog.exprs[a.expr].kind is .Closure { params, body } {
+            for item in items {
+                let depth = m.scope.len()
+                let ident = m.ident.clone()
+                let key = if path == "self" { show(item) } else if field_in(item, path) is .Some(f) { show(f.value) } else { show(item) }
+                m.ident = "$ident[$key]"
+                m.bind("$$0", item.clone())
+                if !params.is_empty() { m.bind(params[0], item.clone()) }
+                for child in build(prog, mut m, body) { node.children.push(child.clone()) }
+                m.scope.truncate(depth)
+                m.ident = move ident
+            }
+            continue
+        }
+        let v = eval(prog, mut m, a.expr)
+        if v is .Array(list) {
+            for item in list { items.push(item.clone()) }
+        } else {
+            m.error(pos, "ForEach needs an array or a range")
+        }
+    }
+}
+
+priv fn build_button(prog: swift_ast.Program, mut m: Machine, mut node: swift_ast.ViewNode, args: Vec<swift_ast.CallArg>, pos: swift_ast.Pos) {
+    let has_action = false
+    for a in args { if a.label == "action" { has_action = true } }
+    for a in args {
+        let closure = prog.exprs[a.expr].kind is .Closure { .. }
+        if a.label == "action" || (closure && a.label.is_empty() && !has_action) {
+            has_action = true
+            let action = compile_action(prog, mut m, a.expr)
+            node.action = action.id.clone()
+            node.binds = action.payload_key.clone()
+        } else if prog.exprs[a.expr].kind is .Closure { body, .. } {
+            for child in build(prog, mut m, body) { node.children.push(child.clone()) }
+        } else {
+            let v = eval(prog, mut m, a.expr)
+            if a.label.is_empty() {
+                let label = swift_ast.ViewNode.new("Text", pos)
+                label.detail = show(v)
+                label.args.push(swift_ast.Arg { label: "", value: v.clone() })
+                node.detail = show(v)
+                node.children.push(move label)
+            } else {
+                node.args.push(swift_ast.Arg { label: a.label.clone(), value: move v })
+            }
+        }
+    }
+    if !has_action { m.error(pos, "Button needs an action closure") }
+}
+
+@derive(Copy, Eq)
+priv enum ModKind {
+    Drawn
+    Ignored
+    Unknown
+}
+
+priv fn modifier_kind(name: str) -> ModKind {
+    match name {
+        "font" | "fontWeight" | "bold" | "italic" | "foregroundColor" | "foregroundStyle" | "tint" | "background" | "padding" | "frame" | "cornerRadius" | "clipShape" | "opacity" | "lineLimit" | "multilineTextAlignment" | "overlay" | "shadow" => .Drawn
+        "fill" | "stroke" | "strokeBorder" | "resizable" | "scaledToFill" | "scaledToFit" | "aspectRatio" | "clipped" | "offset" | "rotationEffect" | "scaleEffect" | "underline" | "strikethrough" | "kerning" | "tracking" | "lineSpacing" | "textCase" | "border" | "disabled" | "hidden" | "fixedSize" | "blur" | "zIndex" | "monospacedDigit" | "navigationTitle" | "preferredColorScheme" | "accessibilityLabel" | "ignoresSafeArea" | "edgesIgnoringSafeArea" => .Drawn
+        "buttonStyle" | "contentShape" | "environmentObject" | "animation" | "transition" | "onAppear" | "onDisappear" | "task" | "accessibilityHidden" | "accessibilityHint" | "accessibilityElement" | "accessibilityAddTraits" | "id" | "tag" | "listStyle" | "textFieldStyle" | "toggleStyle" | "keyboardType" | "scrollIndicators" | "renderingMode" | "interpolation" | "antialiased" | "navigationBarTitleDisplayMode" | "navigationBarHidden" | "sensoryFeedback" | "contentTransition" | "symbolEffect" | "allowsHitTesting" | "submitLabel" | "autocorrectionDisabled" | "textInputAutocapitalization" | "truncationMode" | "minimumScaleFactor" | "layoutPriority" | "imageScale" | "labelsHidden" | "listRowInsets" | "listRowSeparator" | "compositingGroup" | "drawingGroup" | "onChange" | "labelStyle" => .Ignored
+        _ => .Unknown
+    }
+}
+
+/// Source text of a modifier on one line, shortened for the inspector.
+priv fn snippet(prog: swift_ast.Program, file: u64, span: swift_ast.Span) -> str {
+    let src: view str = prog.sources[file]
+    if span.from >= span.to || span.to > src.len() || !src.is_char_boundary(span.from) || !src.is_char_boundary(span.to) { return "" }
+    let line = std.text.join(src[span.from..span.to].split_whitespace(), " ")
+    if line.len() <= 90 { return line }
+    let cut = line.floor_char_boundary(87)
+    "${swift_parser.part(line, 0, cut)}..."
+}
+
+priv fn modify(prog: swift_ast.Program, mut m: Machine, move node: swift_ast.ViewNode, name: str, args: Vec<swift_ast.CallArg>, pos: swift_ast.Pos, source: swift_ast.Span) -> swift_ast.Value {
+    let mod = swift_ast.Modifier { name: name.clone(), args: [], source: snippet(prog, pos.file, source), pos: pos }
+    if name == "onTapGesture" {
+        for a in args {
+            if prog.exprs[a.expr].kind is .Closure { .. } { node.action = compile_action(prog, mut m, a.expr).id }
+        }
+        node.modifiers.push(move mod)
+        return .View(move node)
+    }
+    match modifier_kind(name) {
+        .Unknown => m.warn(pos, "'.$name' is not a supported modifier and has no effect")
+        .Ignored => {}
+        .Drawn => {
+            for a in args {
+                let v: swift_ast.Value = .Nil
+                if prog.exprs[a.expr].kind is .Closure { body, .. } {
+                    let layer = swift_ast.ViewNode.new("ZStack", pos)
+                    layer.children = build(prog, mut m, body)
+                    v = .View(move layer)
+                } else {
+                    v = eval(prog, mut m, a.expr)
+                }
+                mod.args.push(swift_ast.Arg { label: a.label.clone(), value: move v })
+            }
+        }
+    }
+    node.modifiers.push(move mod)
+    .View(move node)
+}
+
+/// The view the phone shows: the app's window content, else `ContentView`, else the first view.
+pub fn root_view(prog: swift_ast.Program, mut m: Machine) -> Option<swift_ast.ViewNode> {
+    let pick = swift_ast.NONE
+    let rank: u64 = 0
+    for t in 0..prog.types.len() {
+        let conforms = prog.types[t].conforms.contains("View")
+        let r: u64 = if prog.types[t].conforms.contains("App") { 3 } else if prog.types[t].name == "ContentView" { 2 } else if conforms { 1 } else { 0 }
+        if r > rank && find_func(prog, prog.types[t].name, "body", true).is_some() {
+            pick = t
+            rank = r
+        }
+    }
+    if pick == swift_ast.NONE {
+        for t in 0..prog.types.len() { if prog.types[t].broken && prog.types[t].conforms.contains("View") { pick = t } }
+    }
+    if pick == swift_ast.NONE { return .None }
+    let v = construct(prog, mut m, pick, [], prog.types[pick].pos)
+    let .View(node) = v else { return .None }
+    if rank < 3 { return .Some(node.clone()) }
+    for window in node.children { for child in window.children { return .Some(child.clone()) } }
+    .Some(node.clone())
+}

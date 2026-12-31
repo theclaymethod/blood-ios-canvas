@@ -1,0 +1,258 @@
+/// SF Symbol stand-ins and the sample project's image catalog, drawn as SVG.
+namespace swift_assets
+
+const LINE: str = "fill='none' stroke='currentColor' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'"
+const SOLID: str = "fill='currentColor' stroke='currentColor' stroke-width='1.4' stroke-linejoin='round'"
+
+const HEART: str = "M12 20.4C5.2 15.9 2.9 12.6 2.9 9.1c0-2.9 2.2-5 4.8-5 1.8 0 3.4 1 4.3 2.6.9-1.6 2.5-2.6 4.3-2.6 2.6 0 4.8 2.1 4.8 5 0 3.500-2.300 6.800-9.100 11.300z"
+const PLANE: str = "M21.200 3 2.800 9.300l7.600 3.900 3.900 7.600zM21.200 3 10.400 13.200"
+const BUBBLE: str = "M5.600 4h12.800A2.600 2.600 0 0 1 21 6.600v8a2.600 2.600 0 0 1-2.600 2.600h-1.200v3.500l-4.400-3.500H5.600A2.600 2.600 0 0 1 3 14.600v-8A2.600 2.600 0 0 1 5.600 4z"
+const BOOKMARK: str = "M6.200 3.400h11.600v17.200L12 15.700l-5.800 4.900z"
+const CLOUD: str = "M7 18.500a4.500 4.500 0 0 1-.5-9 6 6 0 0 1 11.500 1.300 3.900 3.900 0 0 1-.5 7.700z"
+const CLOUD_HIGH: str = "M7 14.500a4.300 4.300 0 0 1-.5-8.600 5.800 5.800 0 0 1 11.200 1.300 3.700 3.700 0 0 1-.4 7.300z"
+const HOUSE: str = "M3.200 11.300 12 3.600l8.800 7.700M5.600 9.500v10.700h4.500v-6h3.800v6h4.500V9.500"
+const HOUSE_FILL: str = "M12 3.200 2.800 11.300h2.500v9.200h4.900v-6.200h3.600v6.200h4.900v-9.200h2.500z"
+
+/// Inner SVG for a symbol on a 24-point grid, or empty when it is not in the set.
+pub fn symbol(name: str) -> str {
+    match name {
+        "heart" => "<path $LINE d='$HEART'/>"
+        "heart.fill" => "<path $SOLID d='$HEART'/>"
+        "paperplane" => "<path $LINE d='$PLANE'/>"
+        "paperplane.fill" => "<path $SOLID d='$PLANE'/>"
+        "bubble.right" | "message" | "bubble.left" => "<path $LINE d='$BUBBLE'/>"
+        "bubble.right.fill" | "message.fill" | "bubble.left.fill" => "<path $SOLID d='$BUBBLE'/>"
+        "bookmark" => "<path $LINE d='$BOOKMARK'/>"
+        "bookmark.fill" => "<path $SOLID d='$BOOKMARK'/>"
+        "house" => "<path $LINE d='$HOUSE'/>"
+        "house.fill" => "<path $SOLID d='$HOUSE_FILL'/>"
+        "magnifyingglass" => "<circle $LINE cx='10.600' cy='10.600' r='7'/><path $LINE d='m15.800 15.800 5 5'/>"
+        "plus" => "<path $LINE d='M12 4.500v15M4.500 12h15'/>"
+        "minus" => "<path $LINE d='M4.500 12h15'/>"
+        "plus.app" | "plus.square" => "<rect $LINE x='3.200' y='3.200' width='17.600' height='17.600' rx='5'/><path $LINE d='M12 8v8M8 12h8'/>"
+        "plus.app.fill" | "plus.square.fill" => "<path fill='currentColor' fill-rule='evenodd' d='M7.500 2.500h9a5 5 0 0 1 5 5v9a5 5 0 0 1-5 5h-9a5 5 0 0 1-5-5v-9a5 5 0 0 1 5-5zm3.500 4.700V11H7.200v2H11v3.800h2V13h3.800v-2H13V7.200z'/>"
+        "plus.circle.fill" => "<path fill='currentColor' fill-rule='evenodd' d='M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20zm-1 5.200V11H7.200v2H11v3.800h2V13h3.800v-2H13V7.200z'/>"
+        "person.crop.circle" | "person.circle" => "<circle $LINE cx='12' cy='12' r='9.200'/><circle $LINE cx='12' cy='9.600' r='3.200'/><path $LINE d='M5.800 18.600c1.400-2.500 3.600-3.700 6.200-3.700s4.800 1.200 6.200 3.700'/>"
+        "person.crop.circle.fill" | "person.circle.fill" => "<path fill='currentColor' fill-rule='evenodd' d='M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20zm0 4.200a3.700 3.700 0 1 0 0 7.400 3.700 3.700 0 0 0 0-7.400zm0 8.900c-2.700 0-4.900 1.100-6.300 3.100A8.400 8.400 0 0 0 12 20.400a8.400 8.400 0 0 0 6.300-2.200c-1.400-2-3.600-3.100-6.300-3.100z'/>"
+        "person" | "person.fill" => "<circle $SOLID cx='12' cy='7.800' r='4'/><path $SOLID d='M4 20.500c.6-4.600 3.900-7 8-7s7.400 2.400 8 7z'/>"
+        "person.2.fill" | "person.2" => "<circle $SOLID cx='8.500' cy='8.500' r='3.300'/><path $SOLID d='M2.200 19.500c.4-3.900 3-6 6.300-6s5.900 2.100 6.300 6z'/><circle $SOLID cx='16.700' cy='9' r='2.600'/><path $SOLID d='M17.300 19.500h4.500c-.2-3.100-2-5-4.800-5.200'/>"
+        "checkmark.seal.fill" => "<path fill='currentColor' fill-rule='evenodd' d='m12 1.800 2.600 2 3.300-.1 1 3.100 2.700 1.900-1 3.200 1 3.200-2.700 1.900-1 3.100-3.300-.1-2.600 2-2.600-2-3.300.1-1-3.100-2.700-1.900 1-3.200-1-3.200 2.700-1.900 1-3.100 3.300.1zm-1.200 13.900 5.700-6.600-1.500-1.300-4.300 5-2-2-1.400 1.400z'/>"
+        "checkmark" => "<path $LINE d='m4.500 12.800 5 5L19.500 6.500'/>"
+        "xmark" => "<path $LINE d='m5.500 5.500 13 13M18.500 5.500l-13 13'/>"
+        "ellipsis" => "<circle fill='currentColor' cx='5' cy='12' r='1.800'/><circle fill='currentColor' cx='12' cy='12' r='1.800'/><circle fill='currentColor' cx='19' cy='12' r='1.800'/>"
+        "chevron.right" => "<path $LINE d='m9 4.500 7.500 7.500L9 19.500'/>"
+        "chevron.left" => "<path $LINE d='M15 4.500 7.500 12l7.500 7.500'/>"
+        "chevron.down" => "<path $LINE d='m4.500 9 7.500 7.500L19.500 9'/>"
+        "chevron.up" => "<path $LINE d='m4.500 15 7.500-7.500 7.500 7.500'/>"
+        "arrow.right" => "<path $LINE d='M4 12h16m-6.500-6.500L20 12l-6.500 6.500'/>"
+        "arrow.clockwise" => "<path $LINE d='M20 12a8 8 0 1 1-2.400-5.700M20 3.500v4.200h-4.200'/>"
+        "moon.fill" | "moon" => "<path $SOLID d='M20.500 14.200A8.800 8.800 0 0 1 9.800 3.500a8.800 8.800 0 1 0 10.700 10.700z'/>"
+        "sun.max.fill" | "sun.max" => "<circle $SOLID cx='12' cy='12' r='4.300'/><path $LINE d='M12 1.800v2.400M12 19.800v2.400M1.800 12h2.400M19.800 12h2.400M4.800 4.800l1.700 1.700M17.500 17.500l1.700 1.700M4.800 19.200l1.700-1.700M17.500 6.500l1.700-1.700'/>"
+        "gearshape" | "gearshape.fill" | "gear" => "<circle $LINE cx='12' cy='12' r='3'/><path $LINE d='M12 2.800v3M12 18.200v3M2.800 12h3M18.200 12h3M5.500 5.500l2.100 2.100M16.400 16.400l2.100 2.100M5.500 18.500l2.100-2.100M16.400 7.600l2.100-2.100'/><circle $LINE cx='12' cy='12' r='6.400'/>"
+        "camera" | "camera.fill" => "<path fill='currentColor' fill-rule='evenodd' d='M8.700 4.500h6.600l1.400 2.300h2.800a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2h2.800zM12 8.800a4.300 4.300 0 1 0 0 8.600 4.300 4.300 0 0 0 0-8.600z'/><circle fill='currentColor' cx='12' cy='13.100' r='2.500'/>"
+        "photo" | "photo.fill" => "<rect $LINE x='2.800' y='4.500' width='18.400' height='15' rx='2.500'/><circle fill='currentColor' cx='8' cy='9.500' r='1.700'/><path $LINE d='m3.500 17.500 5-5 3.500 3.500 4-4.500 4.500 5'/>"
+        "square.grid.3x3" | "square.grid.3x3.fill" => "<path $LINE d='M3.500 3.500h17v17h-17zM9.200 3.500v17M14.800 3.500v17M3.500 9.200h17M3.500 14.800h17'/>"
+        "star" => "<path $LINE d='m12 3 2.700 5.800 6.300.8-4.600 4.400 1.200 6.300L12 17.200l-5.600 3.100 1.200-6.300L3 9.600l6.300-.8z'/>"
+        "star.fill" => "<path $SOLID d='m12 3 2.700 5.800 6.300.8-4.600 4.400 1.200 6.300L12 17.200l-5.600 3.100 1.200-6.300L3 9.600l6.300-.8z'/>"
+        "bell" | "bell.fill" => "<path $LINE d='M5 17.200h14c-1.500-1.500-1.900-3.200-1.900-6.200a5.100 5.100 0 0 0-10.200 0c0 3-.4 4.700-1.900 6.200zM10 20.200h4'/>"
+        "play.fill" => "<path $SOLID d='M6.500 4v16L20 12z'/>"
+        "line.3.horizontal" => "<path $LINE d='M3.500 6.500h17M3.500 12h17M3.500 17.500h17'/>"
+        "square.and.arrow.up" => "<path $LINE d='M8.500 9.500H5.500v11h13v-11h-3M12 14.500v-12m-3.700 3.700L12 2.500l3.700 3.700'/>"
+        "trash" => "<path $LINE d='M4 6.500h16M9 6V3.500h6V6M6 6.500l1 14h10l1-14M10 10.500v6M14 10.500v6'/>"
+        "location.fill" | "mappin" => "<path $SOLID d='M12 21.500s7-6.300 7-11.500a7 7 0 1 0-14 0c0 5.200 7 11.500 7 11.500z'/>"
+        "cloud" | "cloud.fill" => "<path $SOLID d='$CLOUD'/>"
+        "cloud.sun.fill" | "cloud.sun" => "<circle fill='#ffcc00' cx='16.500' cy='7.500' r='3.600'/><path stroke='#ffcc00' stroke-width='1.700' stroke-linecap='round' d='M16.500 1.200v1.300M21.500 2.800l-.9.9M22.900 8h-1.300M11.500 2.800l.9.9'/><path $SOLID d='M7 20a4 4 0 0 1-.4-8 5.400 5.400 0 0 1 10.400 1.200A3.500 3.500 0 0 1 16.500 20z'/>"
+        "cloud.rain.fill" | "cloud.rain" | "cloud.drizzle.fill" | "cloud.heavyrain.fill" => "<path $SOLID d='$CLOUD_HIGH'/><path $LINE d='m8 17.500-1 3M12.300 17.500l-1 3M16.600 17.500l-1 3'/>"
+        "cloud.bolt.fill" | "cloud.bolt.rain.fill" => "<path $SOLID d='$CLOUD_HIGH'/><path fill='#ffcc00' d='m13 14-4 5h2.800l-1 4 4.200-5.200h-2.800z'/>"
+        "cloud.snow.fill" | "cloud.snow" => "<path $SOLID d='$CLOUD_HIGH'/><circle fill='currentColor' cx='7.500' cy='18.500' r='1.200'/><circle fill='currentColor' cx='12' cy='20.500' r='1.200'/><circle fill='currentColor' cx='16.500' cy='18.500' r='1.200'/>"
+        "cloud.fog.fill" => "<path $SOLID d='$CLOUD_HIGH'/><path $LINE d='M5 18h14M7.500 21h9'/>"
+        "moon.stars.fill" | "moon.stars" => "<path $SOLID d='M17.500 15.800A7.600 7.600 0 0 1 8.200 6.500a7.600 7.600 0 1 0 9.300 9.300z'/><path fill='currentColor' d='m16 3 .8 2.200 2.200.8-2.200.8L16 9l-.8-2.200L13 6l2.200-.8zM20.500 9l.5 1.500 1.500.5-1.500.5-.5 1.500-.5-1.500-1.500-.5 1.500-.5z'/>"
+        "wind" => "<path $LINE d='M3 9h11.500a2.800 2.800 0 1 0-2.700-3.500M3 13h15.500a2.800 2.800 0 1 1-2.700 3.500M3 17h8a2.300 2.300 0 1 1-2.200 2.900'/>"
+        "snowflake" => "<path $LINE d='M12 2.500v19M3.800 7.200l16.400 9.600M20.200 7.200 3.800 16.800M9.500 4 12 6.300 14.500 4M9.500 20l2.500-2.300 2.500 2.300'/>"
+        "drop.fill" | "humidity.fill" | "drop" => "<path $SOLID d='M12 2.800c3.500 4.400 6 7.600 6 11a6 6 0 0 1-12 0c0-3.400 2.500-6.600 6-11z'/>"
+        "thermometer" | "thermometer.medium" => "<path $LINE d='M9.500 13.800V5a2.500 2.500 0 0 1 5 0v8.800a4.300 4.300 0 1 1-5 0z'/><circle fill='currentColor' cx='12' cy='17.300' r='2'/><path $LINE d='M12 9v7'/>"
+        "list.bullet" => "<path $LINE d='M8.500 6h12M8.500 12h12M8.500 18h12'/><circle fill='currentColor' cx='4' cy='6' r='1.500'/><circle fill='currentColor' cx='4' cy='12' r='1.500'/><circle fill='currentColor' cx='4' cy='18' r='1.500'/>"
+        "globe" => "<circle $LINE cx='12' cy='12' r='9'/><path $LINE d='M3 12h18M12 3c5 5 5 13 0 18M12 3c-5 5-5 13 0 18'/>"
+        "clock" | "clock.fill" => "<circle $LINE cx='12' cy='12' r='9'/><path $LINE d='M12 6.500V12l3.500 2.500'/>"
+        "calendar" => "<rect $LINE x='3.500' y='5' width='17' height='15.500' rx='2.500'/><path $LINE d='M3.500 10h17M8 2.800v4M16 2.800v4'/>"
+        "sparkles" => "<path $SOLID d='m10 4 1.900 5.100L17 11l-5.100 1.900L10 18l-1.900-5.100L3 11l5.100-1.900zM18.500 3l.8 2.200 2.200.8-2.200.8-.8 2.200-.8-2.200-2.200-.8 2.200-.8zM18 16l.7 1.800 1.800.7-1.800.7L18 21l-.7-1.800-1.800-.7 1.800-.7z'/>"
+        _ => ""
+    }
+}
+
+/// Deterministic pseudo-random step for scattering trees, stars and windows.
+priv fn step(seed: u64) -> u64 {
+    (seed * 1103 + 12345) % 65536
+}
+
+/// A row of conifers along a baseline.
+priv fn pines(seed: u64, count: u64, base: u64, low: u64, high: u64, color: str) -> str {
+    let d = ""
+    let r = seed
+    for i in 0..count {
+        r = step(r)
+        let x = (i * 420) / count + r % 11
+        r = step(r)
+        let h = low + r % (high - low + 1)
+        let w = h / 5 + 2
+        let top = base - h
+        let left = x.to_i64() - w.to_i64()
+        let right = x + w
+        let mid = top + h / 3
+        let lower = top + (h * 2) / 3
+        let half = w / 2
+        d.push("M$x ${top}L${x + half} ${mid}h-${half / 2}L${x + (w * 3) / 4} ${lower}h-${half / 2}L$right ${base}H${left}L${x.to_i64() - (w.to_i64() * 3) / 4 + half.to_i64() / 2} ${lower}h-${half / 2}L${x.to_i64() - half.to_i64() + half.to_i64() / 2} ${mid}h-${half / 2}z")
+    }
+    "<path fill='$color' d='$d'/>"
+}
+
+priv fn stops(colors: str) -> str {
+    let list = colors.split(" ")
+    let out = ""
+    for i in 0..list.len() {
+        let at = (i * 100) / (list.len() - 1)
+        out.push("<stop offset='$at%' stop-color='${list[i]}'/>")
+    }
+    out
+}
+
+priv fn vertical(id: str, colors: str) -> str {
+    "<linearGradient id='$id' x2='0' y2='1'>${stops(colors)}</linearGradient>"
+}
+
+const GRAIN: str = "<filter id='grain' x='0' y='0' width='1' height='1'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' seed='4'/><feColorMatrix values='0 0 0 0 .5 0 0 0 0 .5 0 0 0 0 .5 0 0 0 .55 0'/><feComposite operator='in' in2='SourceGraphic'/></filter>"
+const ROUGH: str = "<filter id='rough' x='-.1' y='-.1' width='1.2' height='1.2'><feTurbulence type='fractalNoise' baseFrequency='.045' numOctaves='4' seed='8' result='n'/><feDisplacementMap in='SourceGraphic' in2='n' scale='16'/></filter>"
+const LEAF: str = "<filter id='leaf' x='-.1' y='-.1' width='1.2' height='1.2'><feTurbulence type='fractalNoise' baseFrequency='.13' numOctaves='3' seed='3' result='n'/><feDisplacementMap in='SourceGraphic' in2='n' scale='13'/></filter>"
+const WATER: str = "<filter id='water' x='0' y='0' width='1' height='1'><feTurbulence type='fractalNoise' baseFrequency='.012 .16' numOctaves='3' seed='12'/><feColorMatrix values='0 0 0 0 1 0 0 0 0 .93 0 0 0 0 .9 2.6 0 0 0 -1.15'/><feComposite operator='in' in2='SourceGraphic'/></filter>"
+const ROCK: str = "<filter id='rock' x='0' y='0' width='1' height='1'><feTurbulence type='fractalNoise' baseFrequency='.05 .014' numOctaves='4' seed='21'/><feColorMatrix values='0 0 0 0 .2 0 0 0 0 .32 0 0 0 0 .45 1.9 0 0 0 -.85'/><feComposite operator='in' in2='SourceGraphic'/></filter>"
+const SOFT: str = "<filter id='soft' x='-.3' y='-.3' width='1.6' height='1.6'><feGaussianBlur stdDeviation='9'/></filter>"
+
+priv fn scene(defs: str, body: str) -> str {
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 400' preserveAspectRatio='xMidYMid slice'><defs>$GRAIN$ROUGH$LEAF$WATER$ROCK$SOFT$defs</defs>$body<rect width='400' height='400' filter='url(#grain)' opacity='.13'/></svg>"
+}
+
+priv fn yosemite() -> str {
+    let defs = "${vertical("sky", "#b9c6d1 #ccd0d3 #e6cfc5 #f3bfa6 #f0ab8d")}${vertical("wall", "#86a9c0 #9dbacb #c4cdd0")}${vertical("dome", "#7fa3bb #a3bdca #d3cdc9")}${vertical("river", "#93a9b2 #c2aea6 #6e8791 #34505c")}${vertical("mist", "#dfe3e200 #e9e2dccc #dfe3e200")}"
+    let left = "M0 74 18 71 48 73 72 82 92 98 99 122 103 158 116 184 132 206 150 236H0z"
+    let right = "M400 74 372 76 358 88 352 116 334 116 318 120 300 116 287 126 280 150 266 178 252 214 246 240H400z"
+    let body = "<rect width='400' height='260' fill='url(#sky)'/><ellipse cx='205' cy='196' rx='120' ry='46' fill='#ffc7a4' opacity='.75' filter='url(#soft)'/><path d='$left' fill='url(#wall)'/><path d='$left' filter='url(#rock)' opacity='.75'/><path d='$right' fill='url(#dome)'/><path d='$right' filter='url(#rock)' opacity='.7'/><path d='M116 206Q165 196 204 214T296 200L300 262H100z' fill='#8fb0bf' opacity='.6'/>${pines(7, 58, 246, 16, 40, "#7ba0b2")}<rect y='206' width='400' height='54' fill='url(#mist)'/>${pines(91, 50, 262, 26, 70, "#4d7486")}${pines(33, 26, 268, 30, 92, "#335a6b")}<path d='M0 256Q90 248 200 262T400 254V292H0z' fill='#2c4a4c'/><g filter='url(#leaf)'><ellipse cx='154' cy='264' rx='44' ry='24' fill='#25403f'/><ellipse cx='250' cy='262' rx='58' ry='30' fill='#1d3534'/><ellipse cx='336' cy='268' rx='52' ry='22' fill='#2b4643'/><ellipse cx='58' cy='272' rx='66' ry='17' fill='#35514a'/></g><path d='M0 282Q120 276 230 288T400 280V400H0z' fill='url(#river)'/><path d='M150 296Q230 288 330 300L400 330V372L250 350z' fill='#efb79a' opacity='.5' filter='url(#soft)'/><path d='M0 282Q120 276 230 288T400 280V400H0z' filter='url(#water)' opacity='.55'/><g filter='url(#rough)' fill='#25363b'><ellipse cx='268' cy='370' rx='17' ry='9'/><ellipse cx='168' cy='316' rx='10' ry='4'/><ellipse cx='214' cy='332' rx='8' ry='4'/><ellipse cx='320' cy='322' rx='14' ry='5'/><ellipse cx='352' cy='348' rx='9' ry='5'/></g><g filter='url(#leaf)'><path d='M0 336Q60 330 108 352T168 400H0z' fill='#22392a'/><path d='M0 352Q50 344 92 366T140 400H0z' fill='#4c6a35'/><path d='M0 372Q40 366 70 382T104 400H0z' fill='#78904a'/></g>"
+    scene(defs, body)
+}
+
+priv fn dunes() -> str {
+    let defs = "${vertical("sky", "#2f4a78 #8c7da0 #eba884 #ffd9a6")}${vertical("a", "#e6a46d #a65f3c")}${vertical("b", "#f3bd82 #b56a3f")}${vertical("c", "#6f3a2c #3d2020")}"
+    scene(defs, "<rect width='400' height='260' fill='url(#sky)'/><circle cx='276' cy='166' r='46' fill='#ffe9bf' opacity='.7' filter='url(#soft)'/><circle cx='276' cy='166' r='20' fill='#fff6e0'/><path d='M0 226Q90 172 170 206T400 190V400H0z' fill='url(#a)' opacity='.75'/><path d='M0 270Q120 196 214 246T400 236V400H0z' fill='url(#b)'/><path d='M214 246Q300 292 290 400H400V236Q300 256 214 246z' fill='url(#c)' opacity='.8'/><path d='M0 330Q90 262 190 330T330 400H0z' fill='#f4c48d'/><path d='M190 330Q250 372 262 400H330Q250 376 190 330z' fill='#7d4531'/><rect y='240' width='400' height='160' filter='url(#water)' opacity='.16'/>")
+}
+
+priv fn coast() -> str {
+    let defs = "${vertical("sky", "#7db7d8 #c5e0e8 #f7ead7")}${vertical("sea", "#3f9fb0 #16788d #0c4f66")}${vertical("cliff", "#e4d6bd #a08763")}"
+    scene(defs, "<rect width='400' height='190' fill='url(#sky)'/><g filter='url(#soft)' fill='#fff' opacity='.85'><ellipse cx='110' cy='66' rx='74' ry='14'/><ellipse cx='290' cy='100' rx='88' ry='11'/></g><rect y='172' width='400' height='228' fill='url(#sea)'/><rect y='172' width='400' height='228' filter='url(#water)' opacity='.6'/><path d='M400 88Q344 92 322 124T270 176 240 262 260 400H400z' fill='url(#cliff)'/><path d='M400 88Q344 92 322 124T270 176 240 262 260 400H400z' filter='url(#rock)' opacity='.65'/><path d='M400 80Q350 82 322 112L300 146Q350 124 400 134z' fill='#5d7a43' filter='url(#leaf)'/><path d='M240 250Q222 300 240 340T252 400' fill='none' stroke='#fff' stroke-width='13' opacity='.85' filter='url(#rough)'/><ellipse cx='80' cy='296' rx='34' ry='15' fill='#6c5b45' filter='url(#rough)'/>")
+}
+
+priv fn city() -> str {
+    let defs = "${vertical("sky", "#0d1436 #37285f #a34a6e #f29a63")}${vertical("glass", "#1b2147 #0b0d22")}"
+    let blocks = ""
+    let lights = ""
+    let r: u64 = 17
+    for i in 0u64..15 {
+        r = step(r)
+        let h = 90 + r % 170
+        let x = i * 28
+        blocks.push("<rect x='$x' y='${330 - h}' width='26' height='$h' fill='url(#glass)'/>")
+        for j in 0..h / 14 {
+            for k in 0u64..3 {
+                r = step(r)
+                if r % 5 < 2 { lights.push("M${x + 4 + k * 7} ${336 - h + j * 14}h4v6h-4z") }
+            }
+        }
+    }
+    scene(defs, "<rect width='400' height='400' fill='url(#sky)'/><ellipse cx='210' cy='280' rx='190' ry='60' fill='#ffb070' opacity='.6' filter='url(#soft)'/>$blocks<path d='$lights' fill='#ffd890' opacity='.9'/><rect y='330' width='400' height='70' fill='#141334'/><rect y='330' width='400' height='70' filter='url(#water)' opacity='.4'/><g filter='url(#soft)' opacity='.8'><rect x='70' y='334' width='16' height='60' fill='#ffb35e'/><rect x='190' y='334' width='20' height='60' fill='#ff7d8e'/><rect x='310' y='334' width='16' height='60' fill='#ffd37a'/></g>")
+}
+
+priv fn forest() -> str {
+    let defs = "${vertical("sky", "#dfe9d8 #b8cdb4 #7c9c80")}"
+    scene(defs, "<rect width='400' height='400' fill='url(#sky)'/>${pines(5, 34, 250, 70, 170, "#8fae95")}<rect y='120' width='400' height='140' fill='#dce8d6' opacity='.5' filter='url(#soft)'/>${pines(61, 24, 310, 100, 230, "#51785d")}<rect y='230' width='400' height='80' fill='#cfdcc5' opacity='.5' filter='url(#soft)'/>${pines(19, 13, 372, 150, 300, "#1f3f30")}<path d='M0 340Q200 312 400 346V400H0z' fill='#182f22' filter='url(#leaf)'/><path d='M178 400Q206 356 196 330L212 330Q230 358 256 400z' fill='#a99a74' opacity='.85'/>")
+}
+
+priv fn aurora() -> str {
+    let stars = ""
+    let r: u64 = 41
+    for _ in 0u64..90 {
+        r = step(r)
+        let x = r % 400
+        r = step(r)
+        stars.push("M$x ${r % 230}h1.300v1.300h-1.300z")
+    }
+    let defs = "${vertical("sky", "#050b20 #0b2440 #12465a")}${vertical("glow", "#42f5a800 #42f5a8dd #2fb0c844")}"
+    scene(defs, "<rect width='400' height='400' fill='url(#sky)'/><path d='$stars' fill='#fff' opacity='.85'/><g filter='url(#soft)'><path d='M-20 210Q80 90 170 150T330 70 430 100V190Q330 150 250 210T80 220-20 270z' fill='url(#glow)'/><path d='M40 160Q140 40 240 100T420 20V90Q320 90 240 160T40 210z' fill='#a06cf0' opacity='.45'/></g><path d='M0 270 70 206 112 240 176 178 236 246 292 200 400 276V320H0z' fill='#0b1c30'/><path d='m176 178-26 25 20 6 14-10 18 10zM292 200l-22 18 20 5 20-8z' fill='#cfe6ee' opacity='.85'/>${pines(23, 40, 316, 14, 44, "#040c16")}<rect y='312' width='400' height='88' fill='#0d3a48'/><rect y='312' width='400' height='88' filter='url(#water)' opacity='.3'/><ellipse cx='200' cy='352' rx='170' ry='20' fill='#42f5a8' opacity='.35' filter='url(#soft)'/>")
+}
+
+priv fn cafe() -> str {
+    let defs = "<radialGradient id='wood'>${stops("#a9744b #7d4d2e #4a2a18")}</radialGradient><radialGradient id='crema'>${stops("#f3dcbd #d5a26b #9b6338")}</radialGradient><radialGradient id='plate' cy='.4'>${stops("#ffffff #f3efe9 #cfc6ba")}</radialGradient>"
+    scene(defs, "<rect width='400' height='400' fill='url(#wood)'/><path d='M0 74H400M0 160H400M0 252H400M0 334H400' stroke='#3b2010' stroke-width='3' opacity='.55' filter='url(#rough)'/><ellipse cx='196' cy='226' rx='136' ry='132' fill='#1b0d06' opacity='.55' filter='url(#soft)'/><circle cx='186' cy='206' r='126' fill='url(#plate)'/><circle cx='186' cy='206' r='88' fill='#e5dccf'/><circle cx='186' cy='204' r='80' fill='#fdfaf5'/><circle cx='186' cy='204' r='69' fill='url(#crema)'/><path d='M186 250C140 218 146 178 166 178c12 0 18 9 20 17 2-8 8-17 20-17 20 0 26 40-20 72z' fill='#fff3e0' opacity='.95'/><path d='M186 238C158 214 160 192 170 192c9 0 14 9 16 15 2-6 7-15 16-15 10 0 12 22-16 46z' fill='#c98f58' opacity='.75'/><path d='M262 184h26q22 0 22 22t-22 22h-26' fill='none' stroke='#fbf7f0' stroke-width='13'/><g filter='url(#leaf)'><ellipse cx='344' cy='74' rx='58' ry='38' fill='#3f6b46'/><ellipse cx='372' cy='116' rx='40' ry='30' fill='#5b8a57'/></g>")
+}
+
+priv fn alpine() -> str {
+    let defs = "${vertical("sky", "#4f86bd #a8cbe2 #e9f1f1")}${vertical("peak", "#f7fbff #9fb5c9 #5c748a")}${vertical("lake", "#3aa7ae #137a8c #0d5168")}"
+    scene(defs, "<rect width='400' height='240' fill='url(#sky)'/><path d='M0 236 60 150 100 176 188 58 232 120 262 98 340 186 400 148V260H0z' fill='url(#peak)'/><path d='M0 236 60 150 100 176 188 58 232 120 262 98 340 186 400 148V260H0z' filter='url(#rock)' opacity='.75'/>${pines(77, 52, 262, 18, 58, "#24493f")}<rect y='256' width='400' height='144' fill='url(#lake)'/><path d='M60 256 188 340 300 256z' fill='#dcecf2' opacity='.4' filter='url(#soft)'/><rect y='256' width='400' height='144' filter='url(#water)' opacity='.4'/><path d='M150 330h92l-12 15q-34 8-68 0z' fill='#a5472e'/><path d='M150 330h92l-4 5h-84z' fill='#e2a46f'/>")
+}
+
+/// One studio portrait. Proportions stay fixed; palette and hair vary by person.
+priv fn portrait(backdrop: str, skin: str, shade: str, hair: str, shirt: str, back_hair: str, front_hair: str, beard: str) -> str {
+    let defs = "<radialGradient id='bg' cx='.35' cy='.3' r='.95'>${stops(backdrop)}</radialGradient><radialGradient id='skin' cx='.4' cy='.36' r='.75'><stop offset='.35' stop-color='$skin'/><stop offset='1' stop-color='$shade'/></radialGradient>${vertical("shirt", shirt)}"
+    let face = "<path d='M168 246h64v66q-32 28-64 0z' fill='$shade'/><path d='M200 92c46 0 66 34 64 82-2 52-30 94-64 94s-62-42-64-94c-2-48 18-82 64-82z' fill='url(#skin)'/><ellipse cx='136' cy='188' rx='9' ry='17' fill='$shade'/><ellipse cx='264' cy='188' rx='9' ry='17' fill='$shade'/>"
+    let features = "<g fill='#fbf8f5'><ellipse cx='173' cy='180' rx='12' ry='6.500'/><ellipse cx='227' cy='180' rx='12' ry='6.500'/></g><g fill='#2c1c14'><circle cx='173.500' cy='180' r='5.600'/><circle cx='227.500' cy='180' r='5.600'/></g><g fill='#fff'><circle cx='175.500' cy='178' r='1.500'/><circle cx='229.500' cy='178' r='1.500'/></g><path d='M158 164q14-8 28-2M214 162q14-6 28 2' fill='none' stroke='$hair' stroke-width='5' stroke-linecap='round' opacity='.85'/><path d='M202 184q8 20 5 28-7 6-16 1' fill='none' stroke='$shade' stroke-width='4' stroke-linecap='round'/>$beard<path d='M174 228q26 20 52 0-8 24-26 24t-26-24z' fill='#a63f40'/><path d='M178 230q22 13 44 0-6 11-22 11t-22-11z' fill='#fff'/>"
+    let body = "<rect width='400' height='400' fill='url(#bg)'/><g filter='url(#soft)' opacity='.4'><circle cx='70' cy='90' r='34' fill='#fff'/><circle cx='344' cy='150' r='26' fill='#fff'/></g>$back_hair<path d='M50 400q6-84 96-104l22-8q32 34 64 0l22 8q90 20 96 104z' fill='url(#shirt)'/>$face$features$front_hair"
+    scene(defs, body)
+}
+
+const NO_BEARD: str = ""
+
+priv fn long_hair(color: str, light: str) -> str {
+    "<path d='M200 58c-70 0-88 54-88 118 0 60-18 98-30 134 34 22 78 16 92-10h52c14 26 58 32 92 10-12-36-30-74-30-134 0-64-18-118-88-118z' fill='$color'/><path d='M118 178c0 60-8 88-18 116M282 178c0 60 8 88 18 116' fill='none' stroke='$light' stroke-width='6' opacity='.5'/>"
+}
+
+priv fn parted(color: str, light: str) -> str {
+    "<path d='M130 190c-8-70 18-118 70-118s78 48 70 118c-6-38-24-62-58-72-22 34-52 48-82 72z' fill='$color'/><path d='M208 80q-30 34-66 58' fill='none' stroke='$light' stroke-width='5' opacity='.5' stroke-linecap='round'/>"
+}
+
+priv fn cropped(color: str, light: str) -> str {
+    "<path d='M132 176c-10-66 14-110 70-110s76 42 66 110c-4-24-10-40-20-52-30 8-68 6-96-4-10 14-16 32-20 56z' fill='$color'/><path d='M150 94q44-28 92-4' fill='none' stroke='$light' stroke-width='6' opacity='.4' stroke-linecap='round'/>"
+}
+
+priv fn stubble(color: str) -> str {
+    "<path d='M140 206c8 44 30 70 60 70s52-26 60-70c-10 14-24 14-34 10-18-7-34-7-52 0-10 4-24 4-34-10z' fill='$color' opacity='.5'/>"
+}
+
+const NAMES: str = "yosemite dunes coast city forest aurora cafe alpine maya theo lucia kai nora you"
+
+pub fn has_image(name: str) -> bool {
+    NAMES.split(" ").contains(name)
+}
+
+/// SVG source of a catalog image, or empty when the catalog has no such name.
+pub fn image(name: str) -> str {
+    match name {
+        "yosemite" => yosemite()
+        "dunes" => dunes()
+        "coast" => coast()
+        "city" => city()
+        "forest" => forest()
+        "aurora" => aurora()
+        "cafe" => cafe()
+        "alpine" => alpine()
+        "maya" => portrait("#c9d3d2 #8f9f9d #4f5d5e", "#f3c6a5", "#cf9270", "#38211a", "#c22b45 #7d1730", long_hair("#38211a", "#8a5a42"), parted("#38211a", "#8a5a42"), NO_BEARD)
+        "theo" => portrait("#8c9a94 #56645f #2b3532", "#c98f62", "#94603c", "#17110f", "#e9ecef #a9b3bd", "", cropped("#17110f", "#584a42"), stubble("#2a1a12"))
+        "lucia" => portrait("#d8cdbd #a5977f #5d6148", "#f6d3ba", "#d6a183", "#b98a4e", "#33454f #17242c", long_hair("#b98a4e", "#ecd09a"), parted("#c4965a", "#f0d9a8"), NO_BEARD)
+        "kai" => portrait("#dff2f3 #9fd2d8 #4f9aa8", "#edbf97", "#bd8560", "#241a18", "#1f7a86 #0e4450", "", cropped("#241a18", "#6b5a50"), NO_BEARD)
+        "nora" => portrait("#efc3a8 #c9785f #6d3440", "#8f5a3c", "#5f3824", "#120c0b", "#f0b43c #b87414", long_hair("#120c0b", "#4b332b"), parted("#120c0b", "#4b332b"), NO_BEARD)
+        "you" => portrait("#d9b98c #8d7a5a #3e4636", "#d9a57c", "#a06d49", "#1c1310", "#c69a5b #7f5a2c", "", cropped("#1c1310", "#5b463a"), stubble("#24160f"))
+        _ => ""
+    }
+}
+
+/// Percent-encodes an SVG for use inside `url("...")`.
+pub fn data_uri(svg: str) -> str {
+    let body = svg.replace("%", "%25").replace("#", "%23").replace("<", "%3C").replace(">", "%3E")
+    "data:image/svg+xml,$body"
+}
