@@ -153,6 +153,31 @@ ul, ol { list-style: none; }
   15%, 45%, 75% { translate: -10px 0; }
   30%, 60%, 90% { translate: 10px 0; }
 }
+.phone.haptic-light { animation: phone-haptic-light .14s ease-out; }
+.phone.haptic-medium { animation: phone-haptic-medium .18s ease-out; }
+.phone.haptic-heavy { animation: phone-haptic-heavy .24s cubic-bezier(.22, 1, .36, 1); }
+.phone.haptic-success { animation: phone-haptic-success .28s ease-out; }
+@keyframes phone-haptic-light {
+  0%, 100% { translate: 0 0; }
+  45% { translate: 0 -1.5px; }
+}
+@keyframes phone-haptic-medium {
+  0%, 100% { translate: 0 0; }
+  35% { translate: 0 -2.5px; }
+  70% { translate: 0 1px; }
+}
+@keyframes phone-haptic-heavy {
+  0%, 100% { translate: 0 0; }
+  25% { translate: 0 -4px; }
+  55% { translate: 0 2.5px; }
+  80% { translate: 0 -1px; }
+}
+@keyframes phone-haptic-success {
+  0%, 100% { translate: 0 0; box-shadow: inset 0 0 0 1px #2b2a29, inset 0 0 0 4px #77746f, inset 0 0 0 5px #1b1a19, 0 0 90px 6px rgb(52 82 190 / .32), 0 30px 60px rgb(0 0 0 / .48); }
+  25% { translate: 0 -2px; box-shadow: inset 0 0 0 1px #2b2a29, inset 0 0 0 4px #62d087, inset 0 0 0 5px #1b1a19, 0 0 90px 8px rgb(98 208 135 / .28), 0 30px 60px rgb(0 0 0 / .48); }
+  55% { translate: 0 0; }
+  75% { translate: 0 -2.5px; box-shadow: inset 0 0 0 1px #2b2a29, inset 0 0 0 4px #62d087, inset 0 0 0 5px #1b1a19, 0 0 90px 8px rgb(98 208 135 / .28), 0 30px 60px rgb(0 0 0 / .48); }
+}
 
 .screen { position: relative; display: flex; flex-direction: column; width: 402px; height: 874px; overflow: hidden; border-radius: 55px; background: #fff; color: #000; isolation: isolate; }
 .screen[data-appearance=dark] { background: #000; color: #fff; }
@@ -266,7 +291,7 @@ ul, ol { list-style: none; }
 .slider-row { display: flex; align-items: center; gap: 8px; min-height: 30px; font-variant-numeric: tabular-nums; }
 .slider-row label:first-child { width: 58px; flex: none; color: var(--text-2); font-size: 12px; }
 .slider-row input[type=range] { flex: 1; accent-color: var(--accent); cursor: pointer; }
-.slider-row output { width: 38px; text-align: right; color: var(--text); font: 12px/1 var(--mono); }
+.slider-row output { width: 46px; text-align: right; color: var(--text); font: 12px/1 var(--mono); white-space: nowrap; }
 .checkbox { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text-2); cursor: pointer; white-space: nowrap; }
 .preset-row { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; }
 .push-form, .sql-form { display: flex; gap: 6px; margin-top: 6px; }
@@ -292,6 +317,36 @@ ul, ol { list-style: none; }
 .mcp-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 8px; border-radius: 6px; background: #131316; border: 1px solid var(--line); }
 .mcp-item code { font: 12px/1.3 var(--mono); color: var(--blue); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mcp-output { margin-top: 8px; padding: 8px 10px; border-radius: 7px; border: 1px solid var(--line); background: #0c0c0e; font: 11.5px/1.45 var(--mono); color: var(--text-2); max-height: 140px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Wave 3 Chat Panel (Codex CLI Bridge) */
+.chat-panel { display: flex; flex-direction: column; min-height: 0; }
+.chat-header { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--line); flex: none; }
+.chat-status { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text-2); }
+.chat-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--text-3); }
+.chat-status[data-state=ready] { color: var(--text); }
+.chat-status[data-state=ready] .chat-dot { background: var(--green); }
+.chat-status[data-state=offline] .chat-dot { background: var(--amber); }
+.chat-status[data-state=error] .chat-dot { background: var(--red); }
+.chat-controls { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.chat-messages { flex: 1; min-height: 0; overflow: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; scrollbar-width: thin; scrollbar-color: #3a3a3e transparent; }
+.chat-empty { margin: auto 0; padding: 16px 8px; color: var(--text-2); font-size: 12.5px; line-height: 1.5; }
+.chat-msg { display: flex; flex-direction: column; gap: 6px; padding: 9px 11px; border-radius: 9px; border: 1px solid var(--line); background: #131316; }
+.chat-msg.user { align-self: flex-end; max-width: 90%; background: #1c243b; border-color: #2b385e; color: #eef2ff; }
+.chat-msg.assistant { align-self: stretch; background: #131316; }
+.chat-msg.error { background: #2d1413; border-color: #542220; color: #ffd2ce; }
+.chat-body { font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-code { margin: 4px 0 0; padding: 8px 10px; border-radius: 6px; background: #0a0a0c; border: 1px solid #222226; font: 11.5px/1.45 var(--mono); color: #dce3f5; overflow-x: auto; max-height: 220px; }
+.chat-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.chat-actions { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
+.chat-composer { flex: none; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px 12px; border-top: 1px solid var(--line); background: #0a0a0c; }
+.chat-composer textarea {
+  width: 100%; min-height: 54px; max-height: 160px; padding: 8px 10px; resize: vertical;
+  border: 1px solid var(--line); border-radius: 8px; background: #141417; color: var(--text);
+  font-size: 12.5px; line-height: 1.45;
+}
+.chat-composer textarea:focus { border-color: var(--accent); outline: none; }
+.chat-composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.chat-target { font: 11.5px/1.3 var(--mono); color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 dialog { width: min(820px, calc(100vw - 48px)); max-height: min(720px, calc(100vh - 48px)); padding: 0; border: 1px solid #3a3a3e; border-radius: 12px; background: #151517; color: var(--text); box-shadow: 0 30px 80px #000; }
 dialog[open] { display: flex; flex-direction: column; }

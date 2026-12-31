@@ -106,6 +106,10 @@ function defaultSensors() {
     location: { ...GPS_CITIES['San Francisco'] },
     battery: { level: 0.84, charging: false },
     network: { mode: 'wifi' },
+    compass: { heading: 0, cardinal: 'N' },
+    lastPhoto: null,
+    lastHaptic: null,
+    lastBiometrics: null,
     lastPush: null,
     lastDeepLink: null,
   };
@@ -551,6 +555,7 @@ function syncInspectorToActiveInstance() {
 
   renderProjects();
   renderSensorsPanel(inst);
+  updateChatTarget();
   if (inst.state) {
     $('#branch-name').textContent = inst.state.branch || 'main';
     renderFiles();
@@ -949,6 +954,7 @@ function openFile(name, line) {
   setCodeTab('swift');
   renderFiles();
   renderEditor();
+  updateChatTarget();
   if (changed) $('#code-swift').scrollTo(0, 0);
   revealLine(line);
 }
@@ -1557,13 +1563,39 @@ function renderSensorsPanel(inst) {
 
   const netMode = typeof network === 'string' ? network : (network?.mode ?? 'wifi');
   markChoice($('#network-mode'), netMode);
+
+  const heading = Math.round(Number(inst.sensors.compass?.heading ?? 0));
+  const cardinal = inst.sensors.compass?.cardinal ?? headingToCardinal(heading);
+  $('#compass-heading').value = heading;
+  $('#compass-val').textContent = `${heading}° ${cardinal}`;
 }
+
+const COMPASS_CARDINALS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+const headingToCardinal = (deg) => COMPASS_CARDINALS[Math.round((((deg % 360) + 360) % 360) / 45) % 8];
 
 function animateShake(inst) {
   inst.phoneEl.classList.remove('shaking');
   void inst.phoneEl.offsetWidth;
   inst.phoneEl.classList.add('shaking');
   setTimeout(() => inst.phoneEl.classList.remove('shaking'), 480);
+}
+
+function animateHaptic(inst, style = 'medium') {
+  const cls = `haptic-${['light', 'medium', 'heavy', 'success'].includes(style) ? style : 'medium'}`;
+  inst.phoneEl.classList.remove('haptic-light', 'haptic-medium', 'haptic-heavy', 'haptic-success');
+  void inst.phoneEl.offsetWidth;
+  inst.phoneEl.classList.add(cls);
+  setTimeout(() => inst.phoneEl.classList.remove(cls), 320);
+}
+
+function appendConsoleEntry(inst, message) {
+  if (!inst) return;
+  if (inst.state) {
+    inst.state.console = [...(inst.state.console ?? []), message];
+    if (inst.id === activeInstanceId) renderConsole();
+  } else {
+    console.info(message);
+  }
 }
 
 function showLocalPushBanner(inst, title, body) {
@@ -1618,6 +1650,16 @@ function handleBridgeSensors(instanceId, sensors, event) {
   if (event?.type === 'shake') {
     animateShake(inst);
     if (inst.kind === 'swift') handleSwiftShake(inst);
+  }
+  if (event?.type === 'haptics') {
+    animateHaptic(inst, event.style);
+    appendConsoleEntry(inst, `[haptics] ${event.style || 'medium'} feedback`);
+  }
+  if (event?.type === 'camera' && sensors?.lastPhoto) {
+    appendConsoleEntry(inst, `[camera] captured ${sensors.lastPhoto.preset} (${sensors.lastPhoto.resolution})`);
+  }
+  if (event?.type === 'biometrics') {
+    appendConsoleEntry(inst, `[biometrics] Face ID ${event.result === 'fail' ? 'not recognized' : 'authenticated'}`);
   }
   if (event?.type === 'deep_link' && inst.kind === 'swift') {
     postAction('deep_link', event.url || '', inst);
@@ -1711,6 +1753,56 @@ function setNetwork(instanceId, modeOrObj) {
   if (inst.id === activeInstanceId) renderSensorsPanel(inst);
   emitSensorEvent(inst, { type: 'network', mode });
   return { ok: true, instanceId: inst.id, network: { mode } };
+}
+
+function setCompassHeading(instanceId, heading) {
+  const inst = resolveInstance(instanceId);
+  if (!inst) return { ok: false, error: 'No simulator instance.' };
+  const normalized = Math.round(((Number(heading) % 360) + 360) % 360) % 360;
+  const next = { heading: normalized, cardinal: headingToCardinal(normalized) };
+  inst.sensors.compass = next;
+  if (inst.id === activeInstanceId) renderSensorsPanel(inst);
+  if (window.IosCanvasWebMCP?.invoke) {
+    window.IosCanvasWebMCP.invoke('device.compass', { instanceId: inst.id, heading: normalized }).catch(() => {});
+  } else {
+    emitSensorEvent(inst, { type: 'compass', heading: normalized });
+  }
+  return { ok: true, instanceId: inst.id, compass: next };
+}
+
+function triggerCameraCapture(instanceId, preset = 'studio') {
+  const inst = resolveInstance(instanceId);
+  if (!inst) return { ok: false, error: 'No simulator instance.' };
+  if (window.IosCanvasWebMCP?.invoke) {
+    window.IosCanvasWebMCP.invoke('device.camera', { instanceId: inst.id, preset }).catch(() => {});
+  } else {
+    emitSensorEvent(inst, { type: 'camera', preset });
+  }
+  return { ok: true, instanceId: inst.id, preset };
+}
+
+function triggerHapticFeedback(instanceId, style = 'medium') {
+  const inst = resolveInstance(instanceId);
+  if (!inst) return { ok: false, error: 'No simulator instance.' };
+  if (window.IosCanvasWebMCP?.invoke) {
+    window.IosCanvasWebMCP.invoke('device.haptics', { instanceId: inst.id, style }).catch(() => {});
+  } else {
+    animateHaptic(inst, style);
+    appendConsoleEntry(inst, `[haptics] ${style} feedback`);
+    emitSensorEvent(inst, { type: 'haptics', style });
+  }
+  return { ok: true, instanceId: inst.id, style };
+}
+
+function triggerBiometricAuth(instanceId, result = 'pass') {
+  const inst = resolveInstance(instanceId);
+  if (!inst) return { ok: false, error: 'No simulator instance.' };
+  if (window.IosCanvasWebMCP?.invoke) {
+    window.IosCanvasWebMCP.invoke('device.biometrics', { instanceId: inst.id, result }).catch(() => {});
+  } else {
+    emitSensorEvent(inst, { type: 'biometrics', result });
+  }
+  return { ok: true, instanceId: inst.id, result };
 }
 
 function sendPushNotification(instanceId, { title, body, app } = {}) {
@@ -1807,6 +1899,21 @@ $('#battery-charging').addEventListener('change', (event) => {
   setBattery(null, { charging: event.target.checked });
 });
 bindChoices($('#network-mode'), (mode) => setNetwork(null, mode));
+$('#compass-heading').addEventListener('input', (event) => {
+  setCompassHeading(null, parseInt(event.target.value, 10));
+});
+$('#camera-presets').addEventListener('click', (event) => {
+  const btn = event.target.closest('button[data-preset]');
+  if (btn) triggerCameraCapture(null, btn.dataset.preset);
+});
+$('#haptic-presets').addEventListener('click', (event) => {
+  const btn = event.target.closest('button[data-style]');
+  if (btn) triggerHapticFeedback(null, btn.dataset.style);
+});
+$('#biometric-presets').addEventListener('click', (event) => {
+  const btn = event.target.closest('button[data-result]');
+  if (btn) triggerBiometricAuth(null, btn.dataset.result);
+});
 $('#push-form').addEventListener('submit', (event) => {
   event.preventDefault();
   sendPushNotification(null, {
@@ -1934,6 +2041,10 @@ const DEFAULT_TOOL_ARGS = {
   'device.location': { city: 'Tokyo', lat: 35.6762, lon: 139.6503 },
   'device.battery': { level: 0.42, charging: true },
   'device.network': { mode: '5g' },
+  'device.camera': { preset: 'yosemite' },
+  'device.compass': { heading: 135 },
+  'device.haptics': { style: 'success' },
+  'device.biometrics': { result: 'pass' },
   'device.push_notification': { title: 'iOS Canvas', body: 'Hello from WebMCP' },
   'device.deep_link': { url: 'ioscanvas://open/home' },
   'device.tap': {},
@@ -2034,6 +2145,10 @@ function invokeFallbackTool(name, args = {}) {
     case 'device.location': return fleetApi.setLocation(id, args);
     case 'device.battery': return fleetApi.setBattery(id, args);
     case 'device.network': return fleetApi.setNetwork(id, args);
+    case 'device.camera': return triggerCameraCapture(id, args.preset);
+    case 'device.compass': return setCompassHeading(id, args.heading);
+    case 'device.haptics': return triggerHapticFeedback(id, args.style);
+    case 'device.biometrics': return triggerBiometricAuth(id, args.result);
     case 'device.push_notification': return fleetApi.pushNotification(id, args);
     case 'device.deep_link': return fleetApi.deepLink(id, args);
     case 'device.tap': return fleetApi.tap(id, args);
@@ -2041,6 +2156,231 @@ function invokeFallbackTool(name, args = {}) {
     default: return { ok: false, error: `Unknown tool: ${name}` };
   }
 }
+
+/* ---------- Codex CLI Chat Bridge ---------- */
+
+const chatState = {
+  status: 'checking',
+  statusText: 'Checking Codex CLI…',
+  mode: 'edit',
+  autoApply: false,
+  busy: false,
+  messages: [],
+};
+
+function formatDuration(durationMs) {
+  if (!isTime(durationMs)) return '';
+  return durationMs >= 1000 ? `${(durationMs / 1000).toFixed(1)}s` : `${Math.round(durationMs)}ms`;
+}
+
+function setChatStatus(state, text) {
+  chatState.status = state;
+  chatState.statusText = text;
+  const elStatus = $('#chat-status');
+  if (elStatus) elStatus.dataset.state = state;
+  const elText = $('#chat-status-text');
+  if (elText) elText.textContent = text;
+}
+
+async function checkChatStatus() {
+  setChatStatus('checking', 'Checking Codex CLI…');
+  try {
+    const response = await fetch('/api/chat/status', { headers: { Accept: 'application/json' } });
+    const raw = await response.text();
+    const data = parseMaybe(raw);
+    if (!response.ok || typeof data !== 'object' || data === null) {
+      setChatStatus('offline', 'Local macOS app required for Codex CLI');
+      return;
+    }
+    const available = data.available === true || data.ready === true || (data.ok === true && data.available !== false);
+    if (available) {
+      const modelSuffix = data.model ? ` · ${data.model}` : '';
+      setChatStatus('ready', `Codex CLI ready${modelSuffix}`);
+    } else {
+      setChatStatus('offline', data.error || 'Local macOS app required for Codex CLI');
+    }
+  } catch {
+    setChatStatus('offline', 'Local macOS app required for Codex CLI');
+  }
+}
+
+function getActiveFileContext(inst = activeInstance()) {
+  if (!inst) return { fileName: null, content: '' };
+  if (inst.kind === 'rn') {
+    const fileName = inst.activeFile || Object.keys(inst.rnFiles ?? {})[0] || 'App.tsx';
+    const content = inst.drafts.get(fileName) ?? inst.rnFiles?.[fileName] ?? '';
+    return { fileName, content };
+  }
+  const fileName = inst.activeFile || inst.state?.files?.[0]?.name || null;
+  const fileObj = inst.state?.files?.find((file) => file.name === fileName);
+  const content = fileName ? (inst.drafts.get(fileName) ?? fileObj?.content ?? '') : '';
+  return { fileName, content };
+}
+
+function updateChatTarget() {
+  const inst = activeInstance();
+  const { fileName } = getActiveFileContext(inst);
+  const targetEl = $('#chat-target');
+  const inputEl = $('#chat-input');
+  if (targetEl) {
+    targetEl.textContent = chatState.mode === 'edit'
+      ? (fileName ? `Target: ${fileName}` : 'No active file')
+      : `Context: ${formatProjectLabel(inst?.projectName || 'Pixgram')}`;
+  }
+  if (inputEl) {
+    inputEl.placeholder = chatState.mode === 'edit'
+      ? (fileName ? `Describe a change to ${fileName}… (⌘↵ to send)` : 'Describe a change to the active file… (⌘↵ to send)')
+      : 'Ask a question about this app… (⌘↵ to send)';
+  }
+}
+
+async function applyChatCode(message) {
+  const inst = resolveInstance(message.instanceId) ?? activeInstance();
+  if (!inst || typeof message.updatedContent !== 'string') return;
+  const { fileName: fallbackFile } = getActiveFileContext(inst);
+  const targetFile = message.targetFile || fallbackFile;
+  if (!targetFile) return;
+
+  inst.activeFile = targetFile;
+  if (inst.kind === 'rn') {
+    inst.rnFiles = { ...(inst.rnFiles ?? {}), [targetFile]: message.updatedContent };
+    inst.drafts.delete(targetFile);
+    renderEditor();
+    await renderRNInstance(inst);
+  } else {
+    inst.drafts.set(targetFile, message.updatedContent);
+    renderFiles();
+    renderEditor();
+    await putFile(targetFile, inst);
+  }
+  message.applied = true;
+  renderChatMessages();
+}
+
+function renderChatMessages() {
+  const list = $('#chat-messages');
+  if (!list) return;
+  if (!chatState.messages.length) {
+    list.replaceChildren(el('li', {
+      className: 'chat-empty',
+      textContent: 'Ask Codex CLI to edit the active SwiftUI or React Native file, or switch to Ask mode to inspect the project.',
+    }));
+    return;
+  }
+  list.replaceChildren(...chatState.messages.map((msg) => {
+    const item = el('li', { className: `chat-msg ${msg.role}${msg.error ? ' error' : ''}` });
+    if (msg.text) item.append(el('div', { className: 'chat-body', textContent: msg.text }));
+    if (msg.updatedContent) {
+      const preview = msg.updatedContent.split('\n').slice(0, 14).join('\n');
+      const truncated = msg.updatedContent.split('\n').length > 14 ? `${preview}\n…` : preview;
+      item.append(el('pre', { className: 'chat-code', textContent: truncated }));
+      const applyBtn = el('button', {
+        type: 'button',
+        className: `button small ${msg.applied ? 'active' : 'primary'}`,
+        textContent: msg.applied ? 'Applied to simulator' : 'Apply to simulator',
+        onclick: () => applyChatCode(msg),
+      });
+      item.append(el('div', { className: 'chat-actions' }, applyBtn));
+    }
+    const metaParts = [];
+    if (msg.model) metaParts.push(msg.model);
+    if (isTime(msg.durationMs)) metaParts.push(formatDuration(msg.durationMs));
+    if (msg.targetFile && msg.role === 'user' && msg.mode === 'edit') metaParts.push(msg.targetFile);
+    if (metaParts.length) {
+      item.append(el('div', { className: 'chat-meta' }, el('span', { textContent: metaParts.join(' · ') })));
+    }
+    return item;
+  }));
+  list.scrollTop = list.scrollHeight;
+}
+
+async function sendChatPrompt() {
+  if (chatState.busy) return;
+  const input = $('#chat-input');
+  const prompt = input.value.trim();
+  if (!prompt) return;
+
+  const inst = activeInstance();
+  const { fileName, content } = getActiveFileContext(inst);
+  const mode = chatState.mode;
+  const project = inst?.projectName || inst?.state?.project_name || 'pixgram';
+
+  input.value = '';
+  chatState.messages.push({ role: 'user', text: prompt, mode, targetFile: fileName });
+  chatState.busy = true;
+  $('#chat-send').disabled = true;
+  const pendingMsg = { role: 'assistant', text: 'Running Codex CLI…' };
+  chatState.messages.push(pendingMsg);
+  renderChatMessages();
+
+  const started = performance.now();
+  try {
+    const response = await fetch('/api/chat', jsonBody('POST', {
+      prompt,
+      project,
+      ...(fileName && { active_file: fileName }),
+      ...(content && { file_content: content }),
+      mode,
+    }));
+    const raw = await response.text();
+    const data = parseMaybe(raw);
+    const elapsed = performance.now() - started;
+
+    if (!response.ok || typeof data !== 'object' || data === null) {
+      pendingMsg.error = true;
+      pendingMsg.text = (typeof data === 'object' && data?.error)
+        ? data.error
+        : 'Local macOS app required for Codex CLI.';
+      pendingMsg.durationMs = elapsed;
+    } else if (data.ok === false) {
+      pendingMsg.error = true;
+      pendingMsg.text = data.error || data.reply || 'Codex CLI returned an error.';
+      pendingMsg.model = data.model;
+      pendingMsg.durationMs = isTime(data.duration_ms) ? data.duration_ms : elapsed;
+    } else {
+      pendingMsg.text = data.reply || (data.updated_content ? `Updated ${fileName || 'active file'}.` : 'Done.');
+      pendingMsg.model = data.model;
+      pendingMsg.durationMs = isTime(data.duration_ms) ? data.duration_ms : elapsed;
+      if (typeof data.updated_content === 'string' && data.updated_content.trim()) {
+        pendingMsg.updatedContent = data.updated_content;
+        pendingMsg.targetFile = fileName;
+        pendingMsg.instanceId = inst?.id;
+        if (chatState.autoApply) await applyChatCode(pendingMsg);
+      }
+      if (chatState.status !== 'ready') {
+        const suffix = data.model ? ` · ${data.model}` : '';
+        setChatStatus('ready', `Codex CLI ready${suffix}`);
+      }
+    }
+  } catch {
+    pendingMsg.error = true;
+    pendingMsg.text = 'Could not reach /api/chat. Start the local macOS app or Blood server to use Codex CLI.';
+    pendingMsg.durationMs = performance.now() - started;
+  } finally {
+    chatState.busy = false;
+    $('#chat-send').disabled = false;
+    renderChatMessages();
+  }
+}
+
+bindChoices($('#chat-mode'), (mode) => {
+  chatState.mode = mode;
+  markChoice($('#chat-mode'), mode);
+  updateChatTarget();
+});
+$('#chat-auto-apply').addEventListener('change', (event) => {
+  chatState.autoApply = event.target.checked;
+});
+$('#chat-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  sendChatPrompt();
+});
+$('#chat-input').addEventListener('keydown', (event) => {
+  if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+    event.preventDefault();
+    sendChatPrompt();
+  }
+});
 
 /* ---------- Tabs and Modes ---------- */
 
@@ -2072,8 +2412,13 @@ function bindChoices(group, onChange) {
 function setTab(tab) {
   ui.tab = tab;
   markChoice($('#tabs'), tab);
-  for (const name of ['code', 'inspect', 'console', 'device']) $(`#panel-${name}`).hidden = name !== tab;
+  for (const name of ['code', 'inspect', 'console', 'chat', 'device']) $(`#panel-${name}`).hidden = name !== tab;
   if (tab === 'console') $('#panel-console').scrollTop = $('#panel-console').scrollHeight;
+  if (tab === 'chat') {
+    updateChatTarget();
+    renderChatMessages();
+    if (chatState.status === 'checking') checkChatStatus();
+  }
   if (tab === 'device') {
     refreshSqlTables();
     renderWebMCPPanel();
@@ -2249,4 +2594,6 @@ setCodeTab('swift');
 setMode('test');
 spawnInstance({ id: 'sim-1', label: 'Device 1', kind: 'swift', project: 'pixgram', device: 'pro', appearance: 'light' });
 initWebMCP();
+checkChatStatus();
+renderChatMessages();
 ensureSqlBackend().then(() => refreshSqlTables()).catch(() => {});
