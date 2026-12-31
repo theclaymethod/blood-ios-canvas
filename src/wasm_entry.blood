@@ -59,3 +59,19 @@ pub fn dispatch_action_json(input: [u8], mut output: [u8]) -> u32 {
     let lines = swift_eval.dispatch_action(action.action_id, action.payload ?? "", mut state)
     write_json("{\"state\":${swift_render.state_json(state)},\"lines\":${std.json.encode(lines)}}", mut output)
 }
+
+pub fn inspect_ipa_json(input: [u8], mut output: [u8]) -> u32 {
+    write_json(ipa_loader.inspect_ipa_json(input), mut output)
+}
+
+pub fn run_arm64_macho_json(input: [u8], max_steps: u64, mut output: [u8]) -> u32 {
+    provide { std.sys.Clock.Fixed } {
+        write_json(arm64_emu.run_arm64_macho_json(input, max_steps), mut output)
+    }
+}
+
+pub fn run_arm64_sensor_json(input: [u8], max_steps: u64, sample: u64, mut output: [u8]) -> u32 {
+    provide { std.sys.Clock.Fixed } {
+        write_json(arm64_emu.run_with_sensor(input, max_steps, .Some(sample)), mut output)
+    }
+}
