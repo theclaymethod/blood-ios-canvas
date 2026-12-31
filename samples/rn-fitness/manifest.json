@@ -1,0 +1,6 @@
+{
+  "name": "Stride (RN)",
+  "kind": "react-native",
+  "entry": "App.tsx",
+  "tables": ["workouts"]
+}
