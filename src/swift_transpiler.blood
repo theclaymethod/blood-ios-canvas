@@ -1,0 +1,665 @@
+namespace swift_transpiler
+
+@derive(std.Json)
+pub struct TranspileTargets {
+    pub layout: str,
+    pub compose: str,
+    pub rn: str,
+    pub react: str,
+    pub pwa: str,
+}
+
+priv struct View {
+    name: str,
+    args: str,
+    binding: str,
+    mods: Map<str, str>,
+    children: Vec<View>,
+}
+
+// Keep calls atomic, including nested calls, quoted delimiters and action lambdas.
+priv fn scan(s: str, start: u64, separator: u8) -> u64 {
+    let i = start
+    let depth: u64 = 0
+    let quoted = false
+    while i < s.len() {
+        let c = s.byte(i)
+        if quoted && c == 92 {
+            i += 1
+        } else if c == 34 {
+            quoted = !quoted
+        } else if !quoted {
+            if depth == 0 && c == separator { return i }
+            if c == 40 || c == 91 || c == 123 { depth += 1 }
+            if c == 41 || c == 93 || c == 125 {
+                if depth == 0 { return i }
+                depth -= 1
+            }
+        }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn word(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c >= 128
+}
+
+priv fn tokens(s: str) -> Vec<str> {
+    let result: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let start = i
+        let c = s.byte(i)
+        i += 1
+        if c <= 32 || c == 59 { continue }
+        if c == 47 && i < s.len() && s.byte(i) == 47 {
+            i = s.find_from("\n", i) ?? s.len()
+            continue
+        }
+        if c == 47 && i < s.len() && s.byte(i) == 42 {
+            i = (s.find_from("*/", i + 1) ?? s.len()) + 2
+            continue
+        }
+        if c == 40 {
+            i = scan(s, i, 41)
+            if i < s.len() && s.byte(i) == 41 { i += 1 }
+        } else if c == 34 {
+            while i < s.len() {
+                let b = s.byte(i)
+                i += 1
+                if b == 34 { break }
+                if b == 92 && i < s.len() { i += 1 }
+            }
+        } else if word(c) {
+            while i < s.len() && word(s.byte(i)) { i += 1 }
+        }
+        result.push(s[start..i].clone())
+    }
+    // Lookahead for optional calls and trailing closures.
+    result.push("")
+    result.push("")
+    result.push("")
+    result
+}
+
+priv fn arguments(ts: Vec<str>, mut i: u64) -> str {
+    if !ts[i].starts_with("(") { return "" }
+    let call = ts[i].clone()
+    i += 1
+    let end = if call.ends_with(")") { call.len() - 1 } else { call.len() }
+    call[1..end].trim()
+}
+
+priv fn views(ts: Vec<str>, mut i: u64, depth: u64) -> Vec<View> {
+    let nodes: Vec<View> = []
+    while ts[i] != "" {
+        let name = ts[i].clone()
+        i += 1
+        if name == "}" && depth > 0 { break }
+        let builtin = match name {
+            "VStack" | "HStack" | "ZStack" | "ScrollView" | "LazyVStack" |
+            "Text" | "Image" | "Button" | "Spacer" | "Divider" | "Circle" |
+            "RoundedRectangle" | "ForEach" | "if" | "else" => true,
+            _ => false,
+        }
+        if !builtin {
+            // Preserve nesting through containers outside the supported vocabulary.
+            if depth > 0 && name == "{" && depth < 64 {
+                let nested = views(ts, mut i, depth + 1)
+                for child in move nested { nodes.push(move child) }
+            }
+            continue
+        }
+        let args = arguments(ts, mut i)
+        if name == "else" && ts[i] == "if" { i += 1 }
+        if name == "if" || name == "else" {
+            while ts[i] != "" && ts[i] != "{" && ts[i] != "}" {
+                args.push(ts[i])
+                i += 1
+            }
+        }
+        let children: Vec<View> = []
+        let binding = "item"
+        if ts[i] == "{" && depth < 64 {
+            i += 1
+            if name == "ForEach" && ts[i + 1] == "in" {
+                binding = ts[i].clone()
+                i += 2
+            }
+            children = views(ts, mut i, depth + 1)
+            if name == "Button" && ts[i] == "label" && ts[i + 1] == ":" && ts[i + 2] == "{" {
+                i += 3
+                children = views(ts, mut i, depth + 1)
+            }
+        }
+        let mods: Map<str, str> = Map.new()
+        while ts[i] == "." && ts[i + 1] != "" {
+            let key = ts[i + 1].clone()
+            i += 2
+            mods.insert(move key, arguments(ts, mut i))
+        }
+        nodes.push(View { name, args, binding, mods, children })
+    }
+    nodes
+}
+
+priv fn arg(s: str, key: str) -> str {
+    let i: u64 = 0
+    while i < s.len() {
+        let end = scan(s, i, 44)
+        let part = s[i..end].trim()
+        if key == "" { return part }
+        if part.starts_with("$key:") { return part[key.len() + 1..part.len()].trim() }
+        i = end + 1
+    }
+    ""
+}
+
+priv fn number(s: str, fallback: str) -> str {
+    if s == "" { return fallback.clone() }
+    let dot = false
+    for i in 0..s.len() {
+        if s.byte(i) == 46 && !dot { dot = true }
+        else if !std.text.is_ascii_digit(s.byte(i)) { return fallback.clone() }
+    }
+    if s.ends_with(".") { return fallback.clone() }
+    if s.starts_with(".") { return "0$s" }
+    s.clone()
+}
+
+priv fn color(value: str) -> str {
+    match value.replace("Color.", ".") {
+        ".red" => "#ff3b30", ".orange" => "#ff9500", ".pink" => "#ff2d55",
+        ".purple" => "#af52de", ".green" => "#34c759", ".blue" => "#007aff",
+        ".yellow" => "#ffcc00", ".white" => "#ffffff", ".black" => "#000000",
+        ".secondary" | ".gray" => "#8e8e93", ".teal" => "#30b0c7",
+        ".cyan" => "#32ade6", ".indigo" => "#5856d6", ".mint" => "#00c7be", ".clear" => "transparent",
+        _ => "#1c1c1e",
+    }
+}
+
+priv fn styles(v: View) -> Map<str, str> {
+    let p: Map<str, str> = Map.new()
+    let m = v.mods
+    let shape = v.name == "Circle" || v.name == "RoundedRectangle"
+    match v.name {
+        "VStack" | "LazyVStack" | "HStack" | "ScrollView" => {
+            p.insert("display", "flex")
+            let row = v.name == "HStack" || v.args.contains(".horizontal")
+            p.insert("flexDirection", if row { "row" } else { "column" })
+            let align = match arg(v.args, "alignment") {
+                ".leading" | ".top" => "flex-start", ".trailing" | ".bottom" => "flex-end", _ => "center",
+            }
+            p.insert("alignItems", move align)
+            p.insert("gap", number(arg(v.args, "spacing"), "8"))
+            if v.name == "ScrollView" { p.insert("overflow", "auto") }
+        },
+        "ZStack" => { p.insert("display", "grid") },
+        "Spacer" => { p.insert("flex", "1") },
+        "Divider" => {
+            p.insert("height", "1")
+            p.insert("width", "100%")
+            p.insert("backgroundColor", "#d1d1d6")
+        },
+        "Circle" | "RoundedRectangle" => {
+            p.insert("backgroundColor", color(m.get("fill") ?? ".primary"))
+            p.insert("borderRadius", if v.name == "Circle" { "9999" } else { number(arg(v.args, "cornerRadius"), "0") })
+        },
+        _ => (),
+    }
+    if m.lookup("padding") is .Some(pad) {
+        let parts = pad.split(",")
+        let amount = number((parts.pop() ?? "").trim(), "16")
+        let key = match arg(pad, "") {
+            ".horizontal" => "paddingHorizontal", ".vertical" => "paddingVertical",
+            ".top" => "paddingTop", ".bottom" => "paddingBottom",
+            ".leading" => "paddingLeft", ".trailing" => "paddingRight", _ => "padding",
+        }
+        p.insert(move key, amount.clone())
+    }
+    let frame = m.get("frame") ?? ""
+    for key in ["width", "height"] {
+        let n = number(arg(frame, key), "")
+        if n != "" { p.insert(key.clone(), move n) }
+    }
+    if arg(frame, "maxWidth") == ".infinity" { p.insert("width", "100%") }
+    if arg(frame, "maxHeight") == ".infinity" { p.insert("height", "100%") }
+    if m.lookup("foregroundColor") is .Some(fg) {
+        p.insert(if shape { "backgroundColor" } else { "color" }, color(fg))
+    }
+    if m.lookup("background") is .Some(bg) { p.insert("backgroundColor", color(bg)) }
+    if m.lookup("cornerRadius") is .Some(radius) { p.insert("borderRadius", number(radius, "0")) }
+    if m.lookup("clipShape") is .Some(clip) {
+        let radius = if clip.contains("RoundedRectangle") {
+            let parts = clip.split(":")
+            number((parts.pop() ?? "").replace(")", "").trim(), "0")
+        } else { "9999" }
+        p.insert("borderRadius", move radius)
+        p.insert("overflow", "hidden")
+    }
+    if m.lookup("opacity") is .Some(alpha) { p.insert("opacity", number(alpha, "1")) }
+    let font = m.get("font") ?? ""
+    if font != "" {
+        let size = match font.split("(")[0] {
+            ".largeTitle" => "34", ".title" => "28", ".title2" => "22", ".title3" => "20",
+            ".subheadline" => "15", ".footnote" => "13", ".caption" => "12", ".caption2" => "11",
+            _ => number(arg(font.replace(".system(", "").replace(")", ""), "size"), "17"),
+        }
+        p.insert("fontSize", move size)
+    }
+    if m.contains("bold") || font.contains("bold") || font == ".headline" { p.insert("fontWeight", "bold") }
+    p
+}
+
+priv fn html(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+priv fn label(v: View) -> str {
+    let s = arg(v.args, "").replace("systemName:", "").trim()
+    if s.starts_with("\"") && s.ends_with("\"") && s.len() > 1 {
+        let decoded: str = std.json.decode(s) ?? s[1..s.len() - 1].clone()
+        return decoded
+    }
+    if s.starts_with("action:") { return "" }
+    s
+}
+
+priv fn rules(p: Map<str, str>, target: str) -> str {
+    let parts: Vec<str> = []
+    for key in p.keys_view() {
+        let val = p.get(key) ?? ""
+        let numeric = number(val, "") != ""
+        if target == "rn" {
+            if val == "grid" || val == "auto" { continue }
+            let js = if numeric { val.clone() } else { std.json.encode(val) }
+            parts.push("$key: $js")
+        } else {
+            let prop = match key {
+                "paddingHorizontal" => "padding-inline", "paddingVertical" => "padding-block",
+                _ => std.text.camel_case(key, 45),
+            }
+            let unit = if numeric && key != "opacity" && key != "flex" { "px" } else { "" }
+            parts.push("$prop: $val$unit")
+        }
+    }
+    std.text.join(parts, if target == "rn" { ", " } else { "; " })
+}
+
+priv fn kotlin_color(s: str) -> str {
+    if s == "transparent" { return "Color.Transparent" }
+    "Color(0xFF${std.text.ascii_upper_str(s[1..s.len()].clone())})"
+}
+
+priv fn compose_call(v: View, p: Map<str, str>) -> str {
+    let mod = "Modifier"
+    let params: Vec<str> = []
+    let name = match v.name {
+        "HStack" => "Row", "VStack" => "Column", "LazyVStack" => "LazyColumn",
+        "ScrollView" => if v.args.contains(".horizontal") { "Row" } else { "Column" },
+        "ZStack" | "Circle" | "RoundedRectangle" => "Box", "Divider" => "HorizontalDivider",
+        _ => v.name.clone(),
+    }
+    let text = std.json.encode(label(v)).replace(r"$", r"\$")
+    if name == "Text" {
+        if v.args == "" || v.args.starts_with("\"") { params.push(text.clone()) }
+        else { params.push("${label(v)}.toString()") }
+    }
+    if name == "Image" {
+        params.push("painter = painterResource(R.drawable.${std.text.ascii_lower_str(label(v)).replace(".", "_").replace("-", "_").replace(" ", "_")})")
+        params.push("contentDescription = $text")
+    }
+    if name == "Button" { params.push("onClick = { }") }
+    if name == "Spacer" { mod.push(".weight(1f)") }
+    if v.name == "ScrollView" {
+        mod.push(if name == "Row" { ".horizontalScroll(rememberScrollState())" } else { ".verticalScroll(rememberScrollState())" })
+    }
+    if p.lookup("borderRadius") is .Some(r) {
+        mod.push(if r == "9999" { ".clip(CircleShape)" } else { ".clip(RoundedCornerShape($r.dp))" })
+    }
+    for key in p.keys_view() {
+        let x = p.get(key) ?? ""
+        match key {
+            "width" | "height" => {
+                if x == "100%" { mod.push(if key == "width" { ".fillMaxWidth()" } else { ".fillMaxHeight()" }) }
+                else { mod.push(".$key($x.dp)") }
+            },
+            "padding" => mod.push(".padding($x.dp)"),
+            "paddingHorizontal" => mod.push(".padding(horizontal = $x.dp)"),
+            "paddingVertical" => mod.push(".padding(vertical = $x.dp)"),
+            "paddingTop" => mod.push(".padding(top = $x.dp)"),
+            "paddingBottom" => mod.push(".padding(bottom = $x.dp)"),
+            "paddingLeft" => mod.push(".padding(start = $x.dp)"),
+            "paddingRight" => mod.push(".padding(end = $x.dp)"),
+            "opacity" => mod.push(".alpha(${x}f)"),
+            "backgroundColor" => mod.push(".background(${kotlin_color(x)})"),
+            "color" if name == "Text" => params.push("color = ${kotlin_color(x)}"),
+            "fontWeight" if name == "Text" => params.push("fontWeight = FontWeight.Bold"),
+            "fontSize" if name == "Text" => params.push("fontSize = $x.sp"),
+            "alignItems" => {
+                if name == "Row" {
+                    let a = match x { "flex-start" => "Top", "flex-end" => "Bottom", _ => "CenterVertically" }
+                    params.push("verticalAlignment = Alignment.$a")
+                } else {
+                    let a = match x { "flex-start" => "Start", "flex-end" => "End", _ => "CenterHorizontally" }
+                    params.push("horizontalAlignment = Alignment.$a")
+                }
+            },
+            "gap" => {
+                let axis = if name == "Row" { "horizontal" } else { "vertical" }
+                params.push("${axis}Arrangement = Arrangement.spacedBy($x.dp)")
+            },
+            _ => (),
+        }
+    }
+    if mod != "Modifier" { params.push("modifier = $mod") }
+    "$name(${std.text.join(params, ", ")})"
+}
+
+priv fn sequence(raw: str, target: str) -> str {
+    let inclusive = raw.contains("...")
+    let parts = raw.split(if inclusive { "..." } else { "..<" })
+    if parts.len() != 2 { return raw.clone() }
+    let start = parts[0].trim()
+    let end = parts[1].trim()
+    if target == "compose" {
+        return if inclusive { "($start..$end).toList()" } else { "($start until $end).toList()" }
+    }
+    if target == "rn" || target == "react" {
+        let extra = if inclusive { " + 1" } else { "" }
+        return "Array.from({ length: $end - $start$extra }, (_, i) => $start + i)"
+    }
+    raw.clone()
+}
+
+priv struct Writer {
+    target: str,
+    code: str,
+    sheet: str,
+    index: u64,
+}
+
+priv fn emit(mut w: Writer, nodes: Vec<View>, indent: str, parent: str) {
+    let condition = ""
+    let first = true
+    for v in nodes {
+        let name = v.name
+        let p = styles(v)
+        if parent == "ZStack" {
+            if w.target == "rn" && !first { p.insert("position", "absolute") }
+            if w.target == "react" { p.insert("gridArea", "1 / 1") }
+        }
+        first = false
+        let next = "$indent  "
+        let rn = w.target == "rn"
+        let jsx = rn || w.target == "react"
+        let lazy = parent == "LazyVStack" && w.target == "compose"
+        let loop_view = name == "ForEach"
+        let control = loop_view || name == "if" || name == "else"
+        let collection = sequence(arg(v.args, ""), w.target)
+        let binding = v.binding
+        let inner = if lazy && !loop_view { "$next  " } else { next.clone() }
+        let pad: view str = if lazy && !loop_view { next } else { indent }
+        let content = label(v)
+        if name == "if" { condition = if v.args == "" { "false" } else { v.args.clone() } }
+        if w.target == "layout" {
+            let width = p.get("width") ?? "auto"
+            let height = p.get("height") ?? "auto"
+            let detail = if control || name == "Text" || name == "Image" || name == "Button" {
+                if content == "" { "" } else { "($content)" }
+            } else { "" }
+            w.code.push("$indent$name$detail [$width × $height] ${rules(p, "layout")}\n")
+            emit(mut w, v.children, next, name)
+        } else if w.target == "compose" {
+            if lazy && !loop_view { w.code.push("${indent}item {\n") }
+            let call = match name {
+                "ForEach" if lazy => "items($collection) { $binding ->",
+                "ForEach" => "$collection.forEach { $binding ->",
+                "if" => "if ($condition) {", "else" if v.args != "" => "else if (${v.args}) {", "else" => "else {",
+                _ => compose_call(v, p),
+            }
+            w.code.push("$pad$call")
+            let block = control || !v.children.is_empty() || name == "Button" || name == "VStack" ||
+                name == "HStack" || name == "ZStack" || name == "LazyVStack" || name == "ScrollView"
+            if block {
+                if !control { w.code.push(" {") }
+                w.code.push("\n")
+                if name == "Button" && content != "" && v.children.is_empty() {
+                    w.code.push("${inner}Text(${std.json.encode(content).replace(r"$", r"\$")})\n")
+                }
+                emit(mut w, v.children, inner, name)
+                w.code.push("$pad}")
+            }
+            w.code.push("\n")
+            if lazy && !loop_view { w.code.push("$indent}\n") }
+        } else if control {
+            let predicate = if name == "else" && v.args != "" {
+                let branch = "!($condition) && (${v.args})"
+                condition = "($condition) || (${v.args})"
+                branch
+            } else if name == "else" { "!($condition)" } else { condition.clone() }
+            if jsx {
+                if loop_view {
+                    w.code.push("$indent{$collection.map(($binding, index) => (\n$next<React.Fragment key={index}>\n")
+                } else { w.code.push("$indent{$predicate && <>\n") }
+            } else {
+                let info = if loop_view { "$binding in $collection" } else { predicate.clone() }
+                let directive = if loop_view { "each" } else { "if" }
+                w.code.push("$indent<template data-$directive=\"${html(info)}\">\n")
+            }
+            let nested = if loop_view && jsx { "$next  " } else { next.clone() }
+            emit(mut w, v.children, nested, name)
+            if !jsx { w.code.push("$indent</template>\n") }
+            else if loop_view { w.code.push("$next</React.Fragment>\n$indent))}\n") }
+            else { w.code.push("$indent</>}\n") }
+        } else {
+            let tag = if rn {
+                match name {
+                    "Text" | "Image" | "ScrollView" => name.clone(),
+                    "Button" => "TouchableOpacity", _ => "View",
+                }
+            } else {
+                match name {
+                    "Text" => "span", "Image" => "img", "Button" => "button", "Divider" => "hr", _ => "div",
+                }
+            }
+            let id = "v${w.index}"
+            w.index += 1
+            let css = rules(p, w.target)
+            w.code.push("$indent<$tag")
+            if rn {
+                if css != "" {
+                    w.sheet.push("  $id: { $css },\n")
+                    w.code.push(" style={styles.$id}")
+                }
+                if name == "ScrollView" && v.args.contains(".horizontal") { w.code.push(" horizontal") }
+            } else if jsx {
+                if css != "" {
+                    w.sheet.push("  .$id { $css }\n")
+                    w.code.push(" className=\"$id\"")
+                }
+            } else if css != "" { w.code.push(" style=\"$css\"") }
+            if !jsx && name == "Text" && !v.args.starts_with("\"") {
+                w.code.push(" data-bind=\"${html(content)}\"")
+            }
+            if name == "Image" {
+                if rn { w.code.push(" source={{ uri: ${std.json.encode(content)} }} />\n") }
+                else if jsx { w.code.push(" src={${std.json.encode(content)}} alt=\"\" />\n") }
+                else { w.code.push(" src=\"${html(content)}\" alt=\"\">\n") }
+                continue
+            }
+            if name == "Divider" && !rn {
+                w.code.push(" />\n")
+                continue
+            }
+            w.code.push(">")
+            if name == "Text" || (name == "Button" && v.children.is_empty() && content != "") {
+                if rn && name == "Button" { w.code.push("<Text>") }
+                if jsx {
+                    let value = if content == "" || arg(v.args, "").starts_with("\"") { std.json.encode(content) } else { content.clone() }
+                    w.code.push("{$value}")
+                } else { w.code.push(html(content)) }
+                if rn && name == "Button" { w.code.push("</Text>") }
+            }
+            if !v.children.is_empty() {
+                w.code.push("\n")
+                emit(mut w, v.children, next, name)
+                w.code.push(indent)
+            }
+            w.code.push("</$tag>\n")
+        }
+    }
+}
+
+priv fn page(file_name: str, body: str) -> str {
+    let title = html(file_name.replace(".swift", ""))
+    let head = "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>$title</title>\n"
+    head.push(r#"<style>
+  body { margin: 0; font: 17px system-ui; }
+  * { box-sizing: border-box; }
+  [style*="display: grid"] > * { grid-area: 1 / 1; }
+</style>
+</head>
+<body>
+<section class="ios-screen">
+"#)
+    head.push(body)
+    head.push(r#"</section>
+<script>
+  // Bind template data without executing source expressions as JavaScript.
+  const state = window.screenState || {};
+  let remaining = 1000;
+  function expand(root, scope) {
+    for (const node of root.querySelectorAll('template')) {
+      if (node.dataset.each) {
+        const [key, source] = node.dataset.each.split(' in ');
+        const range = /^(\d+)\s*\.\.([<.])\s*(\d+)$/.exec(source);
+        const values = range
+          ? Array.from({ length: Math.min(1000, +range[3] - range[1] + (range[2] === '.')) }, (_, i) => i + +range[1])
+          : scope[source] || [];
+        if (!Array.isArray(values)) { node.remove(); continue; }
+        for (const value of values) {
+          if (remaining-- <= 0) break;
+          const copy = node.content.cloneNode(true);
+          expand(copy, { ...scope, [key]: value });
+          node.before(copy);
+        }
+      } else {
+        const expr = node.dataset.if;
+        const negated = expr.startsWith('!(');
+        const key = negated ? expr.slice(2, -1) : expr;
+        const active = key === 'true' || Boolean(scope[key]);
+        if (active !== negated) {
+          const copy = node.content.cloneNode(true);
+          expand(copy, scope);
+          node.before(copy);
+        }
+      }
+      node.remove();
+    }
+    for (const el of root.querySelectorAll('[data-bind]')) {
+      const value = scope[el.dataset.bind];
+      if (value != null) el.textContent = value;
+    }
+  }
+  expand(document.querySelector('.ios-screen'), state);
+  const icons = [192, 512].map(size => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#007aff';
+    ctx.fillRect(0, 0, size, size);
+    ctx.fillStyle = 'white';
+    ctx.font = 'bold ' + size / 2 + 'px system-ui';
+    ctx.textAlign = 'center';
+    ctx.fillText(document.title.slice(0, 1), size / 2, size * .68);
+    return { src: canvas.toDataURL(), sizes: size + 'x' + size, type: 'image/png' };
+  });
+  const manifest = { name: document.title, start_url: location.href, display: 'standalone', icons };
+  const link = document.createElement('link');
+  link.rel = 'manifest';
+  link.href = 'data:application/manifest+json,' + encodeURIComponent(JSON.stringify(manifest));
+  document.head.append(link);
+</script>
+</body>
+</html>
+"#)
+    head
+}
+
+priv fn render(nodes: Vec<View>, file_name: str, target: str) -> str {
+    let w = Writer { target: target.clone(), code: "", sheet: "", index: 0 }
+    emit(mut w, nodes, if target == "layout" { "" } else { "  " }, "")
+    match target {
+        "layout" => "$file_name · bounding boxes [width × height] in pt\n${w.code}",
+        "compose" => "@Composable\nfun Screen() {\n${w.code}}\n",
+        "rn" => "import React from 'react'\nimport { View, Text, ScrollView, Image, TouchableOpacity, StyleSheet } from 'react-native'\n\nexport default function Screen() {\n  return (<>\n${w.code}  </>)\n}\n\nconst styles = StyleSheet.create({\n${w.sheet}})\n",
+        "react" => "import React from 'react'\n\nexport default function Screen() {\n  return (<section className=\"ios-screen\">\n  <style>{`\n  .ios-screen * { box-sizing: border-box }\n${w.sheet}  `}</style>\n${w.code}  </section>)\n}\n",
+        _ => page(file_name, w.code),
+    }
+}
+
+pub fn transpile_swift_source(file_name: str, source: str) -> TranspileTargets {
+    let ts = tokens(source)
+    let i: u64 = 0
+    let nodes = views(ts, mut i, 0)
+    TranspileTargets {
+        layout: render(nodes, file_name, "layout"),
+        compose: render(nodes, file_name, "compose"),
+        rn: render(nodes, file_name, "rn"),
+        react: render(nodes, file_name, "react"),
+        pwa: render(nodes, file_name, "pwa"),
+    }
+}
+
+pub fn transpile_targets_json(file_name: str, source: str) -> str {
+    std.json.encode(transpile_swift_source(file_name, source))
+}
+
+test "nested calls, button labels and escaped text survive all five exports" {
+    let source = r#"VStack(spacing: 12) {
+        HStack { Image(systemName: "star"); Text("A & <B> 🌍").font(.title).bold() }
+        Button(action: { go() }) { Text("Next") }
+        Circle().frame(width: 32, height: 32).foregroundColor(.blue)
+    }.padding(16)"#
+    let out = transpile_swift_source("Home.swift", source)
+    assert out.layout.contains("Circle [32 × 32]")
+    assert out.compose.contains("Modifier.padding(16.dp)")
+    assert out.compose.contains("Text(\"Next\")")
+    assert out.rn.contains("<TouchableOpacity>")
+    assert out.react.contains("gap: 12px")
+    assert out.pwa.contains("A &amp; &lt;B&gt; 🌍")
+    let roundtrip: TranspileTargets = std.json.decode(transpile_targets_json("Home.swift", source))?
+    assert roundtrip.react == out.react
+}
+
+test "lazy rows, conditions, clipping and ranges" {
+    let source = r#"ScrollView {
+        LazyVStack {
+            ForEach(0..<3, id: \.self) { index in
+                if show { Text(index) } else { Divider() }
+            }
+            ZStack {
+                RoundedRectangle(cornerRadius: 6).background(.green)
+                Image("avatar.png").clipShape(Circle()).opacity(0.5)
+            }
+        }
+    }"#
+    let out = transpile_swift_source("Rows.swift", source)
+    assert out.compose.contains("items((0 until 3).toList()) { index ->")
+    assert out.compose.contains("if (show)")
+    assert out.compose.contains(".alpha(0.5f)")
+    assert out.react.contains("Array.from({ length: 3 - 0 }")
+    assert out.react.contains("grid-area: 1 / 1")
+    assert out.rn.contains("position: \"absolute\"")
+    assert out.rn.contains("borderRadius: 9999")
+    assert out.pwa.contains("border-radius: 6px")
+}
+
+test "partial edits and comments" {
+    let out = transpile_swift_source("Edit.swift", "/* Text(\"ignore\") */ VStack { Text(\"こんにちは\").padding(")
+    assert out.layout.contains("こんにちは")
+    assert !out.layout.contains("ignore")
+    assert out.react.contains("padding: 16px")
+}
