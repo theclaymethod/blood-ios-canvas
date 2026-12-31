@@ -24,6 +24,7 @@
   <symbol id="i-braces" viewBox="0 0 16 16"><path d="M6 2.500c-2 0-2 1-2 2.500S4 8 2.500 8C4 8 4 9.500 4 11s0 2.500 2 2.500M10 2.500c2 0 2 1 2 2.500s0 3 1.500 3C12 8 12 9.500 12 11s0 2.500-2 2.500"/></symbol>
   <symbol id="i-target" viewBox="0 0 16 16"><circle cx="8" cy="8" r="4.500"/><circle cx="8" cy="8" r="1"/><path d="M8 1.500v2M8 12.500v2M1.500 8h2M12.500 8h2"/></symbol>
   <symbol id="i-terminal" viewBox="0 0 16 16"><rect x="1.800" y="2.800" width="12.400" height="10.400" rx="2"/><path d="m4.500 6 2 2-2 2M8.500 10.200h3"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 16 16"><path d="M2.5 3.8A1.8 1.8 0 0 1 4.3 2h7.4a1.8 1.8 0 0 1 1.8 1.8v5.4a1.8 1.8 0 0 1-1.8 1.8H6.6L3.4 13.6a.5.5 0 0 1-.9-.35V3.8z"/></symbol>
   <symbol id="i-phone" viewBox="0 0 16 16"><rect x="4" y="1.500" width="8" height="13" rx="2"/><path d="M7 3.500h2"/></symbol>
   <symbol id="i-outline" viewBox="0 0 16 16"><path d="M2.500 5V2.500H5M11 2.500h2.500V5M13.500 11v2.500H11M5 13.500H2.500V11"/><rect x="5.500" y="5.500" width="5" height="5" rx="1"/></symbol>
   <symbol id="i-chevron" viewBox="0 0 16 16"><path d="m4.500 6.500 3.500 3.500 3.500-3.500"/></symbol>
@@ -123,6 +124,7 @@
       <button role="tab" id="tab-code" data-value="code" aria-controls="panel-code"><svg class="icon"><use href="#i-braces"/></svg>Code</button>
       <button role="tab" id="tab-inspect" data-value="inspect" aria-controls="panel-inspect"><svg class="icon"><use href="#i-target"/></svg>Inspect</button>
       <button role="tab" id="tab-console" data-value="console" aria-controls="panel-console"><svg class="icon"><use href="#i-terminal"/></svg>Console</button>
+      <button role="tab" id="tab-chat" data-value="chat" aria-controls="panel-chat"><svg class="icon"><use href="#i-chat"/></svg>Chat</button>
       <button role="tab" id="tab-device" data-value="device" aria-controls="panel-device"><svg class="icon"><use href="#i-phone"/></svg>Device</button>
     </div>
     <div class="diagnostics" id="diagnostics" role="alert" hidden></div>
@@ -154,6 +156,31 @@
     </div>
     <div class="panel scroll" role="tabpanel" id="panel-inspect" aria-labelledby="tab-inspect" hidden></div>
     <div class="panel scroll" role="tabpanel" id="panel-console" aria-labelledby="tab-console" hidden><ol id="console"></ol></div>
+    <div class="panel chat-panel" role="tabpanel" id="panel-chat" aria-labelledby="tab-chat" hidden>
+      <div class="chat-header">
+        <div class="chat-status" id="chat-status" role="status">
+          <span class="chat-dot" id="chat-dot" aria-hidden="true"></span>
+          <span id="chat-status-text">Checking Codex CLI…</span>
+        </div>
+        <div class="chat-controls">
+          <div class="segmented" role="radiogroup" aria-label="Chat mode" id="chat-mode">
+            <button role="radio" data-value="edit" aria-checked="true">Edit active file</button>
+            <button role="radio" data-value="ask" aria-checked="false">Ask</button>
+          </div>
+          <label class="checkbox" title="Automatically apply updated code to the simulator">
+            <input type="checkbox" id="chat-auto-apply"> Auto-apply
+          </label>
+        </div>
+      </div>
+      <ol class="chat-messages" id="chat-messages" aria-live="polite"></ol>
+      <form class="chat-composer" id="chat-form">
+        <textarea id="chat-input" rows="2" placeholder="Describe a change to the active file… (⌘↵ to send)" aria-label="Chat prompt"></textarea>
+        <div class="chat-composer-bar">
+          <span class="chat-target" id="chat-target"></span>
+          <button class="button primary" type="submit" id="chat-send"><svg class="icon"><use href="#i-send"/></svg>Send</button>
+        </div>
+      </form>
+    </div>
     <div class="panel scroll" role="tabpanel" id="panel-device" aria-labelledby="tab-device" hidden>
       <div class="field"><span>Device</span><label class="select"><span class="sr">Device</span><select data-device-select></select><svg class="icon"><use href="#i-chevron"/></svg></label></div>
       <div class="field"><span>Screen size</span><span id="device-size"></span></div>
@@ -204,6 +231,35 @@
             <button role="radio" data-value="wifi">Wi-Fi</button>
             <button role="radio" data-value="5g">5G</button>
             <button role="radio" data-value="offline">Offline</button>
+          </div>
+        </div>
+        <div class="slider-row">
+          <label for="compass-heading">Compass</label>
+          <input type="range" id="compass-heading" min="0" max="359" step="1" value="0">
+          <output id="compass-val">0° N</output>
+        </div>
+        <div class="field">
+          <span>Camera</span>
+          <div class="preset-row" id="camera-presets">
+            <button type="button" class="button small" data-preset="studio">Studio</button>
+            <button type="button" class="button small" data-preset="yosemite">Yosemite</button>
+            <button type="button" class="button small" data-preset="receipt">Receipt</button>
+          </div>
+        </div>
+        <div class="field">
+          <span>Haptics</span>
+          <div class="preset-row" id="haptic-presets">
+            <button type="button" class="button small" data-style="light">Light</button>
+            <button type="button" class="button small" data-style="medium">Medium</button>
+            <button type="button" class="button small" data-style="heavy">Heavy</button>
+            <button type="button" class="button small" data-style="success">Success</button>
+          </div>
+        </div>
+        <div class="field">
+          <span>Face ID</span>
+          <div class="preset-row" id="biometric-presets">
+            <button type="button" class="button small" data-result="pass">Pass</button>
+            <button type="button" class="button small" data-result="fail">Fail</button>
           </div>
         </div>
         <form class="push-form" id="push-form">
