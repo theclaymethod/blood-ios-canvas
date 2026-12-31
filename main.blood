@@ -1,13 +1,68 @@
 namespace ios_canvas
 
-pub fn greet() -> str {
-    "hello from ios_canvas\n"
+const DEFAULT_PORT: u16 = 4190
+const PROJECTS_DIR: str = "samples"
+const FIRST_PROJECT: str = "pixgram"
+
+/// Serves the iOS canvas on 127.0.0.1.
+@derive(cli.Command)
+struct Options {
+    @cli.Command(help: "Port to listen on (default: the PORT variable, then 4190)")
+    port: Option<u16>
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+struct BadPort { value: str }
+
+priv fn chosen_port(options: Options) -> u16 needs { std.sys.Env } fails { BadPort } {
+    if options.port is .Some(port) { return port }
+    let .Some(text) = std.sys.Env.var("PORT") else { return DEFAULT_PORT }
+    let port = std.num.parse_u64(text) catch { _ => fail BadPort { value: text.clone() } }
+    if port > 65_535 { fail BadPort { value: text.clone() } }
+    port.to_u16()
 }
 
-test "greets" {
-    assert greet() == "hello from ios_canvas\n"
+priv fn current_branch() -> str needs { std.sys.Process } {
+    try {
+        let output = std.sys.Process.run(std.sys.Command { args: ["branch", "--show-current"], ..std.sys.command("git") })?
+        std.bytes.to_str(output.stdout)?.trim()
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } | std.Malformed { .. } => "",
+    }
+}
+
+pub fn main() -> u8 fails { http.RouteConflict } {
+    provide { std.sys.Host } {
+        let options = cli.parse<Options>(std.os.args()) catch { usage => return cli.report(usage) }
+        try {
+            let port = chosen_port(options)?
+            let projects = store.load_projects(PROJECTS_DIR, current_branch())?
+            let listener = http.listen(port)?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer signals.close() ?? ()
+            provide { server.Canvas(server.Workspace.open(move projects, FIRST_PROJECT)) } {
+                std.sys.Stdio.eprintln("iOS canvas: http://127.0.0.1:$port")
+                http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+            }
+            0
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("ios_canvas: $path: $kind")
+                1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("ios_canvas: a file in $PROJECTS_DIR is not valid UTF-8")
+                1
+            },
+            store.NoSwiftFiles { dir } => {
+                std.sys.Stdio.eprintln("ios_canvas: no project with .swift files in $dir")
+                1
+            },
+            BadPort { value } => {
+                std.sys.Stdio.eprintln("ios_canvas: PORT is not a port number: $value")
+                1
+            },
+            _ => ?,
+        }
+    }
 }
