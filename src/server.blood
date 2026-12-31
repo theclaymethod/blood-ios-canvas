@@ -17,6 +17,7 @@ const ROUTE_WEBMCP: u32 = 12
 const ROUTE_WASM: u32 = 13
 const ROUTE_RN_APP: u32 = 14
 const ROUTE_RN_MANIFEST: u32 = 15
+const ROUTE_OPFS: u32 = 18
 const ROUTE_CHAT: u32 = 16
 const ROUTE_CHAT_STATUS: u32 = 17
 
@@ -304,6 +305,7 @@ pub layer Canvas(move workspace: Workspace, codex: codex_chat.Codex): http.App n
         b.add(.Get, "/ios_canvas.wasm", ROUTE_WASM)?
         b.add(.Get, "/samples/rn-fitness/App.tsx", ROUTE_RN_APP)?
         b.add(.Get, "/samples/rn-fitness/manifest.json", ROUTE_RN_MANIFEST)?
+        b.add(.Get, "/opfs-snapshot.js", ROUTE_OPFS)?
         b.add(.Get, "/api/state", ROUTE_STATE)?
         b.add(.Put, "/api/files/{name}", ROUTE_FILE)?
         b.add(.Post, "/api/action", ROUTE_ACTION)?
@@ -327,6 +329,7 @@ pub layer Canvas(move workspace: Workspace, codex: codex_chat.Codex): http.App n
             ROUTE_WASM => asset_reply("web/ios_canvas.wasm", "application/wasm"),
             ROUTE_RN_APP => asset_reply("samples/rn-fitness/App.tsx", "text/plain; charset=utf-8"),
             ROUTE_RN_MANIFEST => asset_reply("samples/rn-fitness/manifest.json", "application/json; charset=utf-8"),
+            ROUTE_OPFS => asset_reply("web/opfs-snapshot.js", "text/javascript; charset=utf-8"),
             ROUTE_STATE => Shared.with_mutex(shared, { mut w => view_reply(mut w, req) }),
             ROUTE_FILE => Shared.with_mutex(shared, { mut w => edit_reply(mut w, req) }),
             ROUTE_ACTION => Shared.with_mutex(shared, { mut w => action_reply(mut w, req) }),
