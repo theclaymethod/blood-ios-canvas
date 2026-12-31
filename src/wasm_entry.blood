@@ -1,0 +1,61 @@
+/// Browser ABI: UTF-8 JSON in, UTF-8 JSON out. A short output buffer is
+/// untouched. Retry with the returned byte count. build-wasm.sh adds @export.
+namespace wasm_entry
+
+@derive(std.Json)
+struct File { name: str, content: str }
+
+@derive(std.Json)
+struct Project {
+    files: Vec<File>
+    state: Option<Map<str, str>>
+    active_tab: Option<str>
+}
+
+@derive(std.Json)
+struct Action {
+    action_id: str
+    payload: Option<str>
+    state: Option<Map<str, str>>
+}
+
+priv fn write_json(text: str, mut output: [u8]) -> u32 {
+    if output.len() >= text.len() {
+        let i: u64 = 0
+        while i < text.len() {
+            output[i] = text.byte(i)
+            i += 1
+        }
+    }
+    text.len().to_u32()
+}
+
+priv fn invalid(mut output: [u8]) -> u32 {
+    write_json("{\"error\":\"Invalid JSON request\"}", mut output)
+}
+
+pub fn compile_json(input: [u8], mut output: [u8]) -> u32 {
+    let request = std.json.decode<Project>(std.bytes.to_str(input) ?? "") catch { std.json.Bad { .. } => return invalid(mut output) }
+    let files: Vec<swift_ast.SourceFile> = []
+    for file in request.files {
+        files.push(swift_ast.SourceFile { name: file.name.clone(), content: file.content.clone() })
+    }
+    let state = request.state ?? Map.new()
+    swift_render.seed_state(files, mut state)
+    provide { std.sys.Clock.Fixed } {
+        let r = swift_render.compile_project(files, state, request.active_tab ?? "")
+        write_json("{\"html\":${std.json.encode(r.html)},\"hierarchy\":${r.hierarchy_json},\"ast\":${r.ast_json},\"diagnostics\":${std.json.encode(r.diagnostics)},\"state\":${r.state_json}}", mut output)
+    }
+}
+
+pub fn transpile_json(input: [u8], mut output: [u8]) -> u32 {
+    let file = std.json.decode<File>(std.bytes.to_str(input) ?? "") catch { std.json.Bad { .. } => return invalid(mut output) }
+    write_json(swift_transpiler.transpile_targets_json(file.name, file.content), mut output)
+}
+
+pub fn dispatch_action_json(input: [u8], mut output: [u8]) -> u32 {
+    let action = std.json.decode<Action>(std.bytes.to_str(input) ?? "") catch { std.json.Bad { .. } => return invalid(mut output) }
+    let state = action.state ?? Map.new()
+    let lines = swift_eval.dispatch_action(action.action_id, action.payload ?? "", mut state)
+    write_json("{\"state\":${swift_render.state_json(state)},\"lines\":${std.json.encode(lines)}}", mut output)
+}
