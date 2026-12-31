@@ -2192,7 +2192,7 @@ async function checkChatStatus() {
       setChatStatus('offline', 'Local macOS app required for Codex CLI');
       return;
     }
-    const available = data.available === true || data.ready === true || (data.ok === true && data.available !== false);
+    const available = data.codex_available === true || data.available === true || data.ready === true;
     if (available) {
       const modelSuffix = data.model ? ` · ${data.model}` : '';
       setChatStatus('ready', `Codex CLI ready${modelSuffix}`);
