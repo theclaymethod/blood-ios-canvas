@@ -555,7 +555,6 @@ function syncInspectorToActiveInstance() {
 
   renderProjects();
   renderSensorsPanel(inst);
-  updateChatTarget();
   if (inst.state) {
     $('#branch-name').textContent = inst.state.branch || 'main';
     renderFiles();
@@ -954,7 +953,6 @@ function openFile(name, line) {
   setCodeTab('swift');
   renderFiles();
   renderEditor();
-  updateChatTarget();
   if (changed) $('#code-swift').scrollTo(0, 0);
   revealLine(line);
 }
