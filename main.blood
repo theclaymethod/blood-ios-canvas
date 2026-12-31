@@ -30,19 +30,17 @@ priv fn current_branch() -> str needs { std.sys.Process } {
     }
 }
 
-pub fn main() -> u8 fails { http.RouteConflict } {
+pub fn main() -> u8 fails { http.RouteConflict, http.WorkerLimitExceeded } {
     provide { std.sys.Host } {
         let options = cli.parse<Options>(std.os.args()) catch { usage => return cli.report(usage) }
         try {
             let port = chosen_port(options)?
             let projects = store.load_projects(PROJECTS_DIR, current_branch())?
-            let listener = http.listen(port)?
-            defer { std.sys.Net.close(move listener) ?? () }
             let signals = std.sys.Signals.open([.Int, .Term])?
             defer signals.close() ?? ()
-            provide { server.Canvas(server.Workspace.open(move projects, FIRST_PROJECT)) } {
-                std.sys.Stdio.eprintln("iOS canvas: http://127.0.0.1:$port")
-                http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+            let workspace = server.Workspace.open(move projects, FIRST_PROJECT)
+            provide { std.tasks.PoolTasks } {
+                server.serve(port, move workspace, codex_chat.Codex.find(), signals)?
             }
             0
         } catch {

@@ -2,3 +2,4 @@
 .blood/
 ios_canvas
 *.out
+dist/
