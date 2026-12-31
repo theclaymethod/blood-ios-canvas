@@ -27,6 +27,14 @@ A local SwiftUI and React Native simulator IDE written in pure [Blood](https://g
 open "dist/Blood iOS Canvas.app"
 ```
 
+## Linux console and x86Sim compatibility
+
+Run `./scripts/fetch-unkernel.sh` once, then start the native server as above and select **Unkernel** in Chrome. The helper verifies the pinned [Unkernel](https://github.com/pithings/unkernel) npm archive and caches the SDK, kernel and bundled BusyBox root filesystem under `.scratch/unkernel-cache/`. No network is needed after setup. The worker requires a cross-origin isolated page on localhost or HTTPS. Try `uname -a`, `cat /proc/cpuinfo` and `ls -l /mnt/ios`. The console accepts line input. Switching back to Blood keeps Linux running until reload.
+
+Dropped files persist in this origin’s OPFS and appear read-only over 9p at `/mnt/ios`. Images are opaque files, not extracted volumes. Use a file for a simulator image, not a directory bundle. Clear site data to remove all local data, including saved projects. Blood separately inspects IPAs and runs ARM64 Mach-O code with a 128 MiB input limit and a 100,000-instruction budget.
+
+[How x86Sim works](https://github.com/x86sim/x86sim/blob/b1913de/docs/ARCHITECTURE.md) explains the host requirement. Its Linux launcher and Darling services run on x86-64. Darling supplies Mach and XNU interfaces, and libarm64jit translates Apple ARM64 instructions to x86-64. Unkernel’s kwemu runs AArch64 Linux programs only. Loading an Apple image cannot supply that host stack. x86Sim requires a separate x86-64 Linux installation and Apple runtime, without KVM. This page does not launch or connect to x86Sim.
+
 ## Limits
 
 - Does not boot unmodified App Store / compiled UIKit `.ipa` binaries (no `dyld`, ObjC/Swift runtime ABI, Apple private frameworks, or FairPlay decryption).

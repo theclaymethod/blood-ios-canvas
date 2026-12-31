@@ -47,6 +47,10 @@
     <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="1.500" width="12" height="21" rx="3" fill="#5b8cff"/><rect x="10" y="3.500" width="4" height="1.200" rx=".6" fill="#fff" opacity=".75"/></svg>
     iOS Canvas
   </h1>
+  <div class="segmented" role="radiogroup" aria-label="Runtime" id="runtime">
+    <button role="radio" data-value="blood">Blood</button>
+    <button role="radio" data-value="unkernel">Unkernel</button>
+  </div>
   <label class="select project">
     <span class="sr">Project</span>
     <select id="project"><option value="pixgram">Pixgram</option></select>
@@ -73,6 +77,35 @@
 <div class="connection" id="connection" role="alert" hidden>
   <span></span><button class="button" id="retry">Retry</button>
 </div>
+
+<main id="linux" hidden>
+  <section class="shell">
+    <div class="shell-heading">
+      <h2>Linux console</h2>
+      <button class="button" id="interrupt" disabled>Ctrl+C</button>
+      <button class="button" id="clear-linux">Clear</button>
+      <button class="button" id="retry-linux" hidden>Restart</button>
+    </div>
+    <p id="boot-message" role="status"></p>
+    <pre id="serial" tabindex="0" aria-label="Linux serial output"></pre>
+    <form id="shell-command">
+      <input id="command" aria-label="Linux command" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Enter a Linux command" disabled>
+      <button class="button primary" disabled>Run</button>
+    </form>
+  </section>
+  <section class="mounts">
+    <h2>x86Sim runtime</h2>
+    <p>x86Sim needs an x86-64 Linux host with Darling and an Apple simulator runtime. This ARM64 guest can read the files but can’t boot iOS.</p>
+    <div id="drop-files">
+      <p>Drop an IPA, ARM64 Mach-O or .simruntime image here</p>
+      <input type="file" id="mount-file" hidden>
+      <button class="button" id="choose-file">Choose file</button>
+    </div>
+    <p>Files stay in this browser. Linux reads them at <code>/mnt/ios</code>. Blood inspects IPAs and runs up to 100,000 ARM64 instructions.</p>
+    <p id="mount-message" role="status"></p>
+    <pre id="inspection"></pre>
+  </section>
+</main>
 
 <main class="workspace">
   <aside class="sidebar" aria-label="Project">
@@ -312,6 +345,8 @@
 <script src="/sqlite-runtime.js" defer></script>
 <script src="/rn-runtime.js" defer></script>
 <script src="/webmcp-bridge.js" defer></script>
+<script src="/opfs-snapshot.js" defer></script>
+<script src="/unkernel-x86sim.js" defer></script>
 <script src="/app.js" defer></script>
 </body>
 </html>

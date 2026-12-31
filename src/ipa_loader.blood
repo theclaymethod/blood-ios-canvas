@@ -247,8 +247,7 @@ priv fn extract(b: [u8], f: Entry, limit: u64) -> Vec<u8> {
     out
 }
 
-pub fn inspect_ipa_json(bytes: [u8]) -> str {
-    let files = directory(bytes)
+priv fn app_metadata(bytes: [u8], files: [Entry]) -> (str, Map<str,str>) {
     let root = ""
     let info: Map<str,str> = Map.new()
     for f in files {
@@ -258,6 +257,23 @@ pub fn inspect_ipa_json(bytes: [u8]) -> str {
             break
         }
     }
+    (root, move info)
+}
+
+pub fn executable(bytes: [u8]) -> Vec<u8> {
+    let files = directory(bytes)
+    let (root, info) = app_metadata(bytes, files)
+    let exe = info.get("CFBundleExecutable") ?? ""
+    if exe == "" || exe.contains("/") { return [] }
+    for f in files {
+        if f.name == "$root$exe" { return extract(bytes,f,134217728) }
+    }
+    []
+}
+
+pub fn inspect_ipa_json(bytes: [u8]) -> str {
+    let files = directory(bytes)
+    let (root, info) = app_metadata(bytes, files)
     let exe = info.get("CFBundleExecutable") ?? ""
     if exe == "" || exe.contains("/") { return "{\"ok\":false,\"error\":\"Missing app or invalid Info.plist\"}" }
     let js = ""
