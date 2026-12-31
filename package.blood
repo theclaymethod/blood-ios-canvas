@@ -1,0 +1,5 @@
+Package {
+    name: "ios_canvas"
+    version: "0.1.0"
+    entry: "ios_canvas.main"
+}
