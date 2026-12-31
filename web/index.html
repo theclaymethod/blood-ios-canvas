@@ -11,6 +11,7 @@
 <body>
 <svg class="sprite" aria-hidden="true">
   <symbol id="i-swift" viewBox="0 0 24 24"><rect width="24" height="24" rx="5.5" fill="#e8553a"/><path fill="#fff" d="M13.543 3.41c4.114 2.47 6.545 7.162 5.549 11.131-.024.093-.05.181-.076.272l.002.001c2.062 2.538 1.5 5.258 1.236 4.745-1.072-2.086-3.066-1.568-4.088-1.043a6.803 6.803 0 0 1-.281.158l-.02.012-.002.002c-2.115 1.123-4.957 1.205-7.812-.022a12.568 12.568 0 0 1-5.64-4.838c.649.48 1.35.902 2.097 1.252 3.019 1.414 6.051 1.311 8.197-.002C9.651 12.73 7.101 9.67 5.146 7.191a10.628 10.628 0 0 1-1.005-1.384c2.34 2.142 6.038 4.83 7.365 5.576C8.69 8.408 6.208 4.743 6.324 4.86c4.436 4.466 8.527 6.996 8.527 6.996.154.085.27.154.36.213.085-.215.16-.437.224-.668.708-2.588-.09-5.548-1.893-7.992z"/></symbol>
+  <symbol id="i-react" viewBox="0 0 24 24"><rect width="24" height="24" rx="5.5" fill="#1b3a52"/><circle cx="12" cy="12" r="2.2" fill="#61dafb"/><ellipse cx="12" cy="12" rx="8.2" ry="3.2" fill="none" stroke="#61dafb" stroke-width="1.4"/><ellipse cx="12" cy="12" rx="8.2" ry="3.2" fill="none" stroke="#61dafb" stroke-width="1.4" transform="rotate(60 12 12)"/><ellipse cx="12" cy="12" rx="8.2" ry="3.2" fill="none" stroke="#61dafb" stroke-width="1.4" transform="rotate(120 12 12)"/></symbol>
   <symbol id="i-branch" viewBox="0 0 16 16"><circle cx="4.5" cy="3.5" r="1.7"/><circle cx="4.5" cy="12.5" r="1.7"/><circle cx="11.5" cy="4.5" r="1.7"/><path d="M4.5 5.2v5.6M11.5 6.2c0 2.6-3.4 2.4-5.8 3.6"/></symbol>
   <symbol id="i-tap" viewBox="0 0 16 16"><path d="M6 9.2V4.3a1.2 1.2 0 0 1 2.4 0v3.4l3.4.8c.8.2 1.2.8 1.1 1.6l-.5 2.6c-.2 1-1 1.8-2 1.8H8c-.7 0-1.3-.3-1.700-.8L3.800 10.600c-.8-1.100.6-2.200 1.500-1.300zM3.800 5.300a3.500 3.500 0 1 1 6.800 0"/></symbol>
   <symbol id="i-bug" viewBox="0 0 16 16"><rect x="5" y="5" width="6" height="8" rx="3"/><path d="M6 5a2 2 0 0 1 4 0M8 7.500V13M5 7.500 2.500 6M5 9.500H2M5 11.500 2.500 13M11 7.500 13.500 6M11 9.500h3M11 11.500l2.500 1.500"/></symbol>
@@ -18,6 +19,8 @@
   <symbol id="i-play" viewBox="0 0 16 16"><path d="M4.500 2.800v10.400L13 8z" fill="currentColor"/></symbol>
   <symbol id="i-reset" viewBox="0 0 16 16"><path d="M3.300 6A5.200 5.200 0 1 1 2.800 8.600M3 2.800V6h3.200"/></symbol>
   <symbol id="i-send" viewBox="0 0 16 16"><path d="M14 2 7 9M14 2 9.700 14 7 9 2 6.300z"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 16 16"><path d="M8 10.5V3M4.8 6.2 8 3l3.2 3.2M2.5 11v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1V11"/></symbol>
   <symbol id="i-braces" viewBox="0 0 16 16"><path d="M6 2.500c-2 0-2 1-2 2.500S4 8 2.500 8C4 8 4 9.500 4 11s0 2.500 2 2.500M10 2.500c2 0 2 1 2 2.500s0 3 1.500 3C12 8 12 9.500 12 11s0 2.500-2 2.500"/></symbol>
   <symbol id="i-target" viewBox="0 0 16 16"><circle cx="8" cy="8" r="4.500"/><circle cx="8" cy="8" r="1"/><path d="M8 1.500v2M8 12.500v2M1.500 8h2M12.500 8h2"/></symbol>
   <symbol id="i-terminal" viewBox="0 0 16 16"><rect x="1.800" y="2.800" width="12.400" height="10.400" rx="2"/><path d="m4.500 6 2 2-2 2M8.500 10.200h3"/></symbol>
@@ -45,7 +48,7 @@
   </h1>
   <label class="select project">
     <span class="sr">Project</span>
-    <select id="project"><option>Pixgram</option></select>
+    <select id="project"><option value="pixgram">Pixgram</option></select>
     <svg class="icon"><use href="#i-chevron"/></svg>
   </label>
   <div class="branch" title="Current branch">
@@ -57,6 +60,9 @@
     <button role="radio" data-value="design"><svg class="icon"><use href="#i-cursor"/></svg>Design</button>
   </div>
   <div class="toolbar-actions">
+    <button class="button" id="add-device" title="Spawn another simulator instance"><svg class="icon"><use href="#i-plus"/></svg>Device</button>
+    <button class="button" id="sideload-rn" title="Sideload a React Native .tsx or .jsx file"><svg class="icon"><use href="#i-upload"/></svg>Sideload RN</button>
+    <input type="file" id="rn-file-input" accept=".tsx,.jsx,.ts,.js,.json" hidden>
     <button class="button" id="run"><svg class="icon"><use href="#i-play"/></svg>Run</button>
     <button class="button" id="reset"><svg class="icon"><use href="#i-reset"/></svg>Reset</button>
     <button class="button primary" id="export"><svg class="icon"><use href="#i-send"/></svg>Export Patch</button>
@@ -94,27 +100,14 @@
           </div>
           <button class="toggle" id="outline" aria-pressed="false" title="Outline every view on the canvas"><svg class="icon"><use href="#i-outline"/></svg>Inspect Outline</button>
         </div>
-        <div class="phone-slot" id="slot">
-          <div class="phone" id="phone">
-            <i class="side action"></i><i class="side up"></i><i class="side down"></i><i class="side power"></i>
-            <div class="screen" id="screen">
-              <div class="statusbar" aria-hidden="true">
-                <span class="time">12:07</span>
-                <span class="radios">
-                  <svg viewBox="0 0 19 12" width="19" height="12"><rect y="8" width="3.200" height="4" rx=".8"/><rect x="5.200" y="5.500" width="3.200" height="6.500" rx=".8"/><rect x="10.400" y="2.800" width="3.200" height="9.200" rx=".8"/><rect x="15.600" width="3.200" height="12" rx=".8"/></svg>
-                  <svg viewBox="0 0 17 12" width="17" height="12"><path d="M8.500 2.400c2.300 0 4.400.9 6 2.400l1.200-1.200a10.300 10.300 0 0 0-14.400 0l1.200 1.200a8.700 8.700 0 0 1 6-2.400zm0 3.800c1.300 0 2.500.5 3.400 1.300l1.200-1.200a6.700 6.700 0 0 0-9.200 0l1.200 1.200c.9-.8 2.100-1.300 3.400-1.300zm0 3.500c-.7 0-1.200.2-1.700.6l1.700 1.700 1.700-1.700c-.5-.4-1-.6-1.700-.6z"/></svg>
-                  <svg viewBox="0 0 27 13" width="27" height="13"><rect x=".5" y=".5" width="23" height="12" rx="3.800" fill="none" stroke="currentColor" opacity=".4"/><rect x="2" y="2" width="16" height="9" rx="2.500"/><path d="M25 4.500v4c.8-.3 1.300-1.100 1.300-2s-.5-1.700-1.300-2z" opacity=".5"/></svg>
-                </span>
-              </div>
-              <div class="island" aria-hidden="true"></div>
-              <div class="app" id="app"></div>
-              <div class="overlay" id="overlay" aria-hidden="true"></div>
-              <div class="home-indicator" aria-hidden="true"></div>
-            </div>
-            <i class="home-button"></i>
-          </div>
-        </div>
+        <div class="fleet" id="fleet"></div>
         <p class="timing" id="timing"></p>
+      </div>
+    </div>
+    <div class="drop-overlay" id="drop-overlay" hidden>
+      <div class="drop-card">
+        <svg class="icon"><use href="#i-upload"/></svg>
+        <span>Drop a React Native <code>.tsx</code> or <code>.jsx</code> file to sideload</span>
       </div>
     </div>
     <div class="zoom" role="group" aria-label="Zoom">
@@ -137,7 +130,7 @@
     <div class="panel" role="tabpanel" id="panel-code" aria-labelledby="tab-code">
       <div class="file-head"><h2 id="file-name"></h2><span id="compile-status" role="status"></span></div>
       <div class="segmented wide" role="tablist" aria-label="Code view" id="code-tabs">
-        <button role="tab" data-value="swift" aria-controls="code-swift">Swift</button>
+        <button role="tab" id="code-tab-source" data-value="swift" aria-controls="code-swift">Swift</button>
         <button role="tab" data-value="layout" data-target aria-controls="code-output" hidden>Layout</button>
         <button role="tab" data-value="compose" data-target aria-controls="code-output" hidden>Compose</button>
         <button role="tab" data-value="rn" data-target aria-controls="code-output" title="React Native" hidden>RN</button>
@@ -151,7 +144,7 @@
         <div class="editor">
           <div class="line-mark" id="line-mark" hidden></div>
           <pre id="highlight" aria-hidden="true"></pre>
-          <textarea id="source" aria-label="Swift source" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" wrap="off"></textarea>
+          <textarea id="source" aria-label="Source code" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" wrap="off"></textarea>
         </div>
       </div>
       <div class="code" id="code-output" tabindex="0" hidden>
@@ -169,8 +162,81 @@
           <button role="radio" data-value="light">Light</button><button role="radio" data-value="dark">Dark</button>
         </div>
       </div>
+
+      <h3>Sensors &amp; Actions</h3>
+      <div class="sensor-group">
+        <div class="field">
+          <span>Motion</span>
+          <button class="button" type="button" id="sensor-shake">Shake Device</button>
+        </div>
+        <div class="slider-row">
+          <label for="accel-x">Accel X</label>
+          <input type="range" id="accel-x" min="-2" max="2" step="0.1" value="0">
+          <output id="accel-x-val">0.0</output>
+        </div>
+        <div class="slider-row">
+          <label for="accel-y">Accel Y</label>
+          <input type="range" id="accel-y" min="-2" max="2" step="0.1" value="0">
+          <output id="accel-y-val">0.0</output>
+        </div>
+        <div class="slider-row">
+          <label for="accel-z">Accel Z</label>
+          <input type="range" id="accel-z" min="-2" max="2" step="0.1" value="-1">
+          <output id="accel-z-val">-1.0</output>
+        </div>
+        <div class="field">
+          <span>GPS Location</span>
+          <div class="preset-row" id="gps-presets">
+            <button type="button" class="button small" data-city="San Francisco" data-lat="37.7749" data-lng="-122.4194">San Francisco</button>
+            <button type="button" class="button small" data-city="Tokyo" data-lat="35.6762" data-lng="139.6503">Tokyo</button>
+            <button type="button" class="button small" data-city="Reykjavik" data-lat="64.1466" data-lng="-21.9426">Reykjavik</button>
+          </div>
+        </div>
+        <div class="slider-row">
+          <label for="battery-level">Battery</label>
+          <input type="range" id="battery-level" min="0" max="100" step="1" value="84">
+          <output id="battery-val">84%</output>
+          <label class="checkbox"><input type="checkbox" id="battery-charging"> Charging</label>
+        </div>
+        <div class="field">
+          <span>Network</span>
+          <div class="segmented" role="radiogroup" aria-label="Network mode" id="network-mode">
+            <button role="radio" data-value="wifi">Wi-Fi</button>
+            <button role="radio" data-value="5g">5G</button>
+            <button role="radio" data-value="offline">Offline</button>
+          </div>
+        </div>
+        <form class="push-form" id="push-form">
+          <input type="text" id="push-title" value="Stride" placeholder="Notification title" aria-label="Push title">
+          <input type="text" id="push-body" value="Goal reached: 5,000 steps today" placeholder="Notification message" aria-label="Push message">
+          <button class="button" type="submit" id="send-push">Send Push</button>
+        </form>
+      </div>
+
       <h3>State</h3>
       <table id="state"><thead class="sr"><tr><th>Name</th><th>Value</th></tr></thead><tbody></tbody></table>
+
+      <div class="section-head">
+        <h3>SQLite Database</h3>
+        <div class="section-actions">
+          <button type="button" class="button small" id="sql-refresh">Refresh</button>
+          <button type="button" class="button small" id="sql-reset">Reset DB</button>
+        </div>
+      </div>
+      <div class="sql-tables" id="sql-tables"></div>
+      <form class="sql-form" id="sql-form">
+        <input type="text" id="sql-input" value="SELECT * FROM workouts" spellcheck="false" autocomplete="off" aria-label="SQL query">
+        <button class="button" type="submit" id="sql-run">Run</button>
+      </form>
+      <div class="sql-status" id="sql-status"></div>
+      <div class="sql-results-wrap"><table class="sql-results" id="sql-results"><thead></thead><tbody></tbody></table></div>
+
+      <div class="section-head">
+        <h3>WebMCP Tools</h3>
+        <span class="mcp-count" id="webmcp-count"></span>
+      </div>
+      <ul class="mcp-list" id="webmcp-tools"></ul>
+      <pre class="mcp-output" id="webmcp-output" hidden></pre>
     </div>
   </section>
 </main>
@@ -187,6 +253,9 @@
   <p id="reset-message"></p>
   <div class="dialog-actions"><button class="button" data-close>Cancel</button><button class="button danger" id="confirm-reset">Discard and reset</button></div>
 </dialog>
+<script src="/sqlite-runtime.js" defer></script>
+<script src="/rn-runtime.js" defer></script>
+<script src="/webmcp-bridge.js" defer></script>
 <script src="/app.js" defer></script>
 </body>
 </html>
