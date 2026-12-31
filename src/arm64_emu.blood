@@ -1,0 +1,300 @@
+namespace arm64_emu
+
+struct Cpu {
+    x: Vec<u64>
+    pc: u64
+    base: u64
+    ram: Vec<u8>
+    flags: u64
+    output: Vec<u8>
+    logs: Vec<u8>
+    sensor: Option<u64>
+    halted: bool
+}
+
+priv fn reg(c: Cpu, i: u64) -> u64 {
+    if i == 31 { 0 } else { c.x[i] }
+}
+
+priv fn condition(f: u64, code: u64) -> bool {
+    let n = (f & 8) != 0
+    let z = (f & 4) != 0
+    let carry = (f & 2) != 0
+    let v = (f & 1) != 0
+    let yes = match code >> 1 {
+        0 => z
+        1 => carry
+        2 => n
+        3 => v
+        4 => carry && !z
+        5 => n == v
+        6 => !z && n == v
+        _ => true
+    }
+    code == 15 || yes != ((code & 1) != 0)
+}
+
+priv fn sx(v: u64, bits: u64) -> u64 {
+    let sign: u64 = 1 << (bits-1)
+    std.u64.wrapping_sub(v ^ sign,sign)
+}
+
+priv fn transfer(mut c: Cpu, addr: u64, index: u64, width: u64, load: bool) -> bool {
+    if addr < c.base || addr-c.base > c.ram.len()-width { return false }
+    let a = addr-c.base
+    if load {
+        if index != 31 { c.x[index] = ipa_loader.le(c.ram,a,width) }
+    } else {
+        let value = reg(c,index)
+        for j in 0..width { c.ram[a+j] = ((value >> (j*8)) & 255).to_u8() }
+    }
+    true
+}
+
+// x16 = 1/4 for Darwin exit/write. Canvas 0x1000 reads the instruction
+// counter, 0x1001 logs x1..x1+x2 separately from standard output.
+// 0x1002 reads the host-supplied sensor sample (X acceleration in µm/s²).
+// Carry reports unavailable data, preserving the difference from a zero reading.
+priv fn syscall(mut c: Cpu, steps: u64) -> bool {
+    let id = c.x[16]
+    if id == 1 { c.halted = true; return true }
+    if id == 0x1000 { c.x[0] = steps; return true }
+    if id == 0x1002 {
+        c.flags = c.flags & 13
+        if c.sensor is .Some(sample) { c.x[0] = sample }
+        else { c.flags = c.flags | 2 }
+        return true
+    }
+    if id != 0x1001 && (id != 4 || c.x[0] != 1) { return false }
+    let ptr = c.x[1]
+    let n = c.x[2]
+    if ptr < c.base || n > c.ram.len() || ptr-c.base > c.ram.len()-n || c.output.len()+c.logs.len()+n > 1048576 { return false }
+    for i in 0..n {
+        let ch = c.ram[ptr-c.base+i]
+        if id == 4 { c.output.push(ch) } else { c.logs.push(ch) }
+    }
+    c.x[0] = n
+    true
+}
+
+// Architectural arithmetic wraps. Guest addresses are checked before indexing.
+@overflow(wrap)
+priv fn step(mut c: Cpu, op: u64, steps: u64) -> bool {
+    let pc = c.pc
+    c.pc += 4
+    let d = op & 31
+    let n = (op >> 5) & 31
+    let m = (op >> 16) & 31
+    let wide = (op >> 31) != 0
+    let bits: u64 = if wide { 64 } else { 32 }
+    let mask: u64 = if wide { std.u64.MAX } else { 0xffffffff }
+    let a = reg(c,n) & mask
+    let b = reg(c,m) & mask
+    let kind = (op >> 29) & 3
+    let shift = (op >> 10) & 63
+    let value: u64 = 0
+    let sp = false
+    if op == 0xd4001001 { return syscall(mut c,steps) }
+    if op == 0xd503201f { return true }
+    if (op & 0xfffffc1f) == 0xd65f0000 { c.pc = a; return true }
+    if (op & 0x7c000000) == 0x14000000 {
+        if wide { c.x[30] = c.pc }
+        c.pc = pc + sx(op & 0x3ffffff,26)*4
+        return true
+    }
+    if (op & 0xff000010) == 0x54000000 || (op & 0x7e000000) == 0x34000000 {
+        let take = if (op & 0x7e000000) == 0x34000000 {
+            ((reg(c,d) & mask) != 0) == ((op & 0x1000000) != 0)
+        } else { condition(c.flags,op & 15) }
+        if take { c.pc = pc + sx((op >> 5) & 0x7ffff,19)*4 }
+        return true
+    }
+    if (op & 0x9f000000) == 0x10000000 || (op & 0x9f000000) == 0x90000000 {
+        let imm = sx(((op >> 3) & 0x1ffffc) | kind,21)
+        if d != 31 { c.x[d] = if wide { (pc & 0xfffffffffffff000)+imm*4096 } else { pc+imm } }
+        return true
+    }
+    if (op & 0xbfc00000) == 0xb9000000 || (op & 0xbfc00000) == 0xb9400000 {
+        let width: u64 = if (op & 0x40000000) != 0 { 8 } else { 4 }
+        let addr = c.x[n]+((op >> 10)&4095)*width
+        return transfer(mut c,addr,d,width,(op & 0x400000) != 0)
+    }
+    if (op & 0x7e000000) == 0x28000000 {
+        let mode = (op >> 23)&3
+        if mode == 0 { return false }
+        let width: u64 = if wide { 8 } else { 4 }
+        let target = c.x[n]+sx((op >> 15)&127,7)*width
+        let addr = if mode == 1 { c.x[n] } else { target }
+        let load = (op & 0x400000) != 0
+        if !transfer(mut c,addr,d,width,load) || !transfer(mut c,addr+width,(op >> 10)&31,width,load) { return false }
+        if mode != 2 { c.x[n] = target }
+        return true
+    }
+    if (op & 0x1f800000) == 0x12800000 {
+        let pos = ((op >> 21)&3)*16
+        if pos >= bits || kind == 1 { return false }
+        let imm = ((op >> 5)&65535) << pos
+        value = if kind == 0 { mask ^ imm } else if kind == 2 { imm } else { (reg(c,d) & (mask ^ (65535 << pos))) | imm }
+    } else if (op & 0x1f800000) == 0x12000000 {
+        // DecodeBitMasks for a rotated run of ones replicated to register width.
+        let size_tag = ((op >> 16)&64) | (63 ^ shift)
+        if size_tag < 2 || kind == 3 { return false }
+        let width: u64 = 1 << (63-std.u64.leading_zeros(size_tag))
+        let ones = (shift & (width-1))+1
+        if width > bits || ones == width { return false }
+        let r = m | ((op >> 16)&32)
+        let imm: u64 = 0
+        for i in 0..bits {
+            if (i+r)%width < ones { imm = imm | (1 << i) }
+        }
+        value = if kind == 0 { a & imm } else if kind == 1 { a | imm } else { a ^ imm }
+        sp = true
+    } else if (op & 0x7fe0fc00) == 0x1b007c00 {
+        value = a*b
+    } else if (op & 0x7fe0f800) == 0x1ac02000 {
+        value = if (op & 1024) == 0 { a << (b%bits) } else { a >> (b%bits) }
+    } else if (op & 0x7f800000) == 0x53000000 {
+        let r = (op >> 16)&63
+        if r >= bits || shift >= bits { return false }
+        if shift == bits-1 { value = a >> r }
+        else if shift+1 == r { value = a << (bits-r) }
+        else { return false }
+    } else {
+        let immediate = (op & 0x1f800000) == 0x11000000
+        let logic = (op & 0x1f200000) == 0x0a000000
+        if !immediate && !logic && (op & 0x1f200000) != 0x0b000000 { return false }
+        let lhs = if immediate { c.x[n] & mask } else { a }
+        let rhs = b
+        if immediate {
+            rhs = ((op >> 10)&4095) << (((op >> 22)&1)*12)
+            sp = (kind&1) == 0
+        } else {
+            if shift >= bits { return false }
+            let mode = (op >> 22)&3
+            if mode == 0 { rhs = (b << shift)&mask }
+            else if mode == 1 { rhs = b >> shift }
+            else if mode == 2 {
+                rhs = b >> shift
+                if shift > 0 && (b >> (bits-1)) != 0 { rhs = rhs | ((mask << (bits-shift)) & mask) }
+            }
+            else { return false }
+        }
+        if logic {
+            if kind == 3 { return false }
+            value = if kind == 0 { lhs & rhs } else if kind == 1 { lhs | rhs } else { lhs ^ rhs }
+        } else {
+            let sub = kind >= 2
+            value = (if sub { lhs-rhs } else { lhs+rhs }) & mask
+            if (kind&1) != 0 {
+                let sign: u64 = 1 << (bits-1)
+                let carry = if sub { lhs >= rhs } else { value < lhs }
+                let overflow = (((lhs ^ rhs)&sign) != 0) == sub && ((lhs ^ value)&sign) != 0
+                c.flags = 0
+                if (value&sign) != 0 { c.flags += 8 }
+                if value == 0 { c.flags += 4 }
+                if carry { c.flags += 2 }
+                if overflow { c.flags += 1 }
+            }
+        }
+    }
+    if d != 31 || sp { c.x[d] = value & mask }
+    true
+}
+
+// A freestanding WASM module has no clock. The browser times the export.
+priv fn clock_ns() -> u64 needs { std.sys.Clock } {
+    if std.os.target() is .Wasm { return 0 }
+    std.sys.Clock.now()
+}
+
+pub fn run_arm64_macho_json(macho_bytes: [u8], max_steps: u64) -> str needs { std.sys.Clock } {
+    run_with_sensor(macho_bytes,max_steps,.None)
+}
+
+pub fn run_with_sensor(macho_bytes: [u8], max_steps: u64, sensor: Option<u64>) -> str needs { std.sys.Clock } {
+    let ram = ipa_loader.thin(macho_bytes)
+    let .Some(image) = ipa_loader.parse_image(ram) else { return "{\"ok\":false,\"error\":\"Invalid ARM64 image\"}" }
+    let start = image.base+image.text_offset
+    let end = start+image.text_size
+    let x: Vec<u64> = Vec.filled(32,0)
+    for _ in 0..65536 { ram.push(0) }
+    x[31] = image.base+(ram.len()/16)*16
+    let c = Cpu { x: move x, ram: move ram, base: image.base, pc: image.base+image.entry_offset, flags: 0, sensor: sensor, halted: false, output: [], logs: [] }
+    let started = clock_ns()
+    let steps: u64 = 0
+    let reason = "step limit"
+    while steps < max_steps && !c.halted {
+        if c.pc < start || c.pc > end-4 || c.pc%4 != 0 { reason = "invalid pc"; break }
+        let op = ipa_loader.le(c.ram,c.pc-c.base,4)
+        steps += 1
+        if !step(mut c,op,steps) { reason = "unsupported instruction, syscall or memory fault"; break }
+    }
+    let elapsed = clock_ns()-started
+    let mips = if elapsed == 0 { "null" } else { std.json.encode(steps.to_f64()*1000.0/elapsed.to_f64()) }
+    if c.halted { reason = "" }
+    let out = std.bytes.to_str(c.output) ?? ""
+    let logs = std.bytes.to_str(c.logs) ?? ""
+    "{\"ok\":${c.halted},\"steps\":$steps,\"exit_code\":${c.x[0]},\"stdout\":${std.json.encode(out)},\"log\":${std.json.encode(logs)},\"x0\":${c.x[0]},\"pc\":${c.pc},\"trace_count\":$steps,\"mips\":$mips,\"error\":${std.json.encode(reason)}}"
+}
+
+// clang -target arm64-apple-ios15. BL into a framed 20-iteration
+// Fibonacci loop, then write(1, "fib\n", 4) and exit with the result.
+test "ARM64 Mach-O BL, STP/LDP, SUBS/B.NE, RET and Darwin SVC" {
+    let header: Vec<u32> = [
+        0xfeedfacf,0x0100000c,0,2,2,176,0,0,
+        25,152,0x45545f5f,0x5458,0,0,0,1,16384,0,0,0,304,0,7,5,1,0,
+        0x65745f5f,0x7478,0,0,0x45545f5f,0x5458,0,0,208,1,96,0,208,2,0,0,0,0,0,0,
+        0x80000028,24,208,0,0,0
+    ]
+    let code: Vec<u32> = [
+        0xd2800280,0x9400000a,0xaa0003f3,0xd2800020,0x10000261,0xd2800082,
+        0xd2800090,0xd4001001,0xaa1303e0,0xd2800030,0xd4001001,0xa9bf7bfd,
+        0x910003fd,0xd2800001,0xd2800022,0x8b020023,0xaa0203e1,0xaa0303e2,
+        0xf1000400,0x54ffff81,0xaa0103e0,0xa8c17bfd,0xd65f03c0,0x0a626966
+    ]
+    let bytes = std.bytes.Bytes.new()
+    for word in header { bytes.push_u32_le(word) }
+    for word in code { bytes.push_u32_le(word) }
+    let b = std.bytes.Bytes.into_vec(move bytes)
+    provide { std.sys.Clock.Live } {
+        let result = run_arm64_macho_json(b,500)
+        assert result.contains("\"exit_code\":6765")
+        assert result.contains("\"steps\":118")
+        assert result.contains("fib\\n")
+        assert run_arm64_macho_json(b,5).contains("step limit")
+        // Redirect write to the Canvas log.
+        b[208+25] = 0
+        b[208+26] = 130
+        b[208+24] = 48
+        assert run_arm64_macho_json(b,500).contains("\"log\":\"fib\\n\"")
+        b[208] = 0
+        b[211] = 0
+        assert run_arm64_macho_json(b,500).contains("unsupported")
+    }
+}
+
+test "immediates, zero register, W/X stack loads, CBZ, branches and shifts" {
+    // clang assembly computes (((0xffffffff & 15) | 16) ^ 8) * 2 * 7.
+    // Branches to BRK if the memory round trip or compare fails.
+    let code: Vec<u32> = [
+        0x92800000,0xf2e24680,0xd28000e1,0xd10083ff,
+        0xf90007e0,0xf94007e2,0xb90013e2,0xb94013e3,
+        0x910083ff,0xca020004,0xb5000044,0xb4000044,
+        0xd4200020,0x92400c65,0xb27c00a5,0xd27d00a5,
+        0xd37ef4a5,0xd341fca5,0x9b017ca5,0xf10508bf,
+        0x54ffff0b,0x54fffeec,0x54fffec1,0xaa0503e0,
+        0xd2800030,0xd4001001
+    ]
+    let c = Cpu { x: Vec.filled(32,0), ram: Vec.filled(128,0), base: 0, pc: 0, flags: 0, sensor: .Some(1234), halted: false, output: [], logs: [] }
+    c.x[31] = 128
+    for i in 0..30 {
+        if c.halted { break }
+        let op = code[c.pc/4].to_u64()
+        assert step(mut c,op,i)
+    }
+    assert c.halted && c.x[0] == 322 && c.x[31] == 128
+    assert c.x[2] == 0x1234ffffffffffff && c.x[3] == 0xffffffff
+    c.x[16] = 0x1002
+    assert syscall(mut c,1) && c.x[0] == 1234
+    assert !transfer(mut c,125,0,8,true)
+}

@@ -1,0 +1,318 @@
+namespace ipa_loader
+
+// All offsets below are relative to a bounded slice (archive, thin image or plist).
+priv fn fits(b: [u8], p: u64, n: u64) -> bool {
+    p <= b.len() && n <= b.len() - p
+}
+
+pub fn le(b: [u8], p: u64, n: u64) -> u64 {
+    if !fits(b,p,n) { return 0 }
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | b[p+n-1-i].to_u64() }
+    v
+}
+
+priv fn be(b: [u8], p: u64, n: u64) -> u64 {
+    if !fits(b,p,n) || n > 8 { return 0 }
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | b[p+i].to_u64() }
+    v
+}
+
+priv fn cstr(b: [u8], p: u64, end: u64) -> str {
+    if p >= end || end > b.len() { return "" }
+    let i = p
+    while i < end && b[i] != 0 { i += 1 }
+    std.bytes.to_str(b[p..i]) ?? ""
+}
+
+@derive(std.Json)
+pub struct Image {
+    pub base: u64
+    pub text_offset: u64
+    pub text_size: u64
+    pub entry_offset: u64
+    pub frameworks: Vec<str>
+    pub symbols: Vec<str>
+}
+
+pub fn thin(data: [u8]) -> Vec<u8> {
+    if be(data,0,4) != 0xcafebabe { return data.to_vec() }
+    let count = be(data,4,4)
+    if !fits(data,8,count*20) { return [] }
+    for i in 0..count {
+        let p = 8+i*20
+        if be(data,p,4) == 0x100000c {
+            let a = be(data,p+8,4)
+            let n = be(data,p+12,4)
+            if fits(data,a,n) { return data[a..a+n].to_vec() }
+        }
+    }
+    []
+}
+
+pub fn parse_image(b: [u8]) -> Option<Image> {
+    let end = 32+le(b,20,4)
+    if le(b,0,4) != 0xfeedfacf || le(b,4,4) != 0x100000c || end > b.len() { return .None }
+    let m = Image { base: 0, text_offset: 0, text_size: 0, entry_offset: 0, frameworks: [], symbols: [] }
+    let p: u64 = 32
+    let pc: u64 = 0
+    for _ in 0..le(b,16,4) {
+        let cmd = le(b,p,4)
+        let size = le(b,p+4,4)
+        if size < 8 || p+size > end { return .None }
+        if cmd == 0x19 {
+            if size < 72 || 72+80*le(b,p+64,4) > size { return .None }
+            if cstr(b,p+8,p+24) == "__TEXT" {
+                m.base = le(b,p+24,8)
+                if m.base > 0x0000ffffffffffff || le(b,p+40,8) != 0 { return .None }
+                for i in 0..le(b,p+64,4) {
+                    let q = p+72+i*80
+                    if cstr(b,q,q+16) == "__text" {
+                        m.text_offset = le(b,q+48,4)
+                        m.text_size = le(b,q+40,8)
+                        if !fits(b,m.text_offset,m.text_size) { return .None }
+                    }
+                }
+            }
+        } else if cmd == 0x80000028 {
+            if size < 24 { return .None }
+            m.entry_offset = le(b,p+8,8)
+        } else if cmd == 5 {
+            if size < 288 || le(b,p+8,4) != 6 || le(b,p+12,4) < 68 { return .None }
+            pc = le(b,p+272,8)
+        } else if cmd == 12 || cmd == 0x80000018 || cmd == 0x8000001f {
+            let off = le(b,p+8,4)
+            if off < 24 || off >= size { return .None }
+            let name = cstr(b,p+off,p+size)
+            for part in name.split("/") {
+                if part.ends_with(".framework") { m.frameworks.push(part[0..part.len()-10].clone()) }
+            }
+        } else if cmd == 2 {
+            if size < 24 { return .None }
+            let syms = le(b,p+8,4)
+            let count = le(b,p+12,4)
+            let strings = le(b,p+16,4)
+            let len = le(b,p+20,4)
+            if !fits(b,syms,count*16) || !fits(b,strings,len) { return .None }
+            for i in 0..std.num.min(count,65536) {
+                let a = strings+le(b,syms+i*16,4)
+                let s = cstr(b,a,std.num.min(a+1024,strings+len))
+                if s.contains("OBJC") || s.contains(r"$s") || s.starts_with("__T") || s.contains("[") { m.symbols.push(move s) }
+                if m.symbols.len() >= 4096 { break }
+            }
+        }
+        p += size
+    }
+    if pc != 0 {
+        if pc < m.base { return .None }
+        m.entry_offset = pc-m.base
+    }
+    if m.entry_offset == 0 { m.entry_offset = m.text_offset }
+    if p != end || m.text_size < 4 || m.entry_offset < m.text_offset || m.entry_offset > m.text_offset+m.text_size-4 { return .None }
+    .Some(move m)
+}
+
+priv fn object_size(b: [u8], mut p: u64) -> u64 {
+    if p >= b.len() { return 0 }
+    let n = be(b,p,1) & 15
+    p += 1
+    if n < 15 { return n }
+    let tag = be(b,p,1)
+    if tag < 16 || tag > 19 { return 0 }
+    let width: u64 = 1 << (tag-16)
+    let result = be(b,p+1,width)
+    p += 1+width
+    result
+}
+
+priv fn scalar(b: [u8], offset: u64) -> str {
+    if offset >= b.len() { return "" }
+    let tag = be(b,offset,1)
+    if tag == 9 { return "true" }
+    if tag == 8 { return "false" }
+    let p = offset
+    let n = object_size(b,mut p)
+    if n > 65536 || !fits(b,p,n) { return "" }
+    if tag >> 4 == 5 || tag >> 4 == 7 { return std.bytes.to_str(b[p..p+n]) ?? "" }
+    if tag >> 4 == 6 && fits(b,p,n*2) {
+        let units: Vec<u16> = []
+        for i in 0..n { units.push(be(b,p+i*2,2).to_u16()) }
+        return std.utf16.utf16_to_utf8_strict(units) ?? ""
+    }
+    ""
+}
+
+priv fn binary_plist(b: [u8]) -> Map<str,str> {
+    let result: Map<str,str> = Map.new()
+    if b.len() < 40 { return result }
+    let t = b.len()-32
+    let width = be(b,t+6,1)
+    let refsize = be(b,t+7,1)
+    let count = be(b,t+8,8)
+    let root = be(b,t+16,8)
+    let table = be(b,t+24,8)
+    if width == 0 || width > 8 || refsize == 0 || refsize > 8 || count > t || root >= count || table > t || count*width > t-table { return result }
+    let p = be(b,table+root*width,width)
+    if p >= table || be(b,p,1) >> 4 != 13 { return result }
+    let n = object_size(b,mut p)
+    if n > 4096 || p > table || n*2*refsize > table-p { return result }
+    for i in 0..n {
+        let k = be(b,p+i*refsize,refsize)
+        let v = be(b,p+(n+i)*refsize,refsize)
+        if k >= count || v >= count { return Map.new() }
+        let key = scalar(b,be(b,table+k*width,width))
+        if wanted(key) { result.insert(move key,scalar(b,be(b,table+v*width,width))) }
+    }
+    result
+}
+
+priv fn wanted(key: str) -> bool {
+    key == "CFBundleIdentifier" || key == "CFBundleDisplayName" || key == "CFBundleShortVersionString" || key == "MinimumOSVersion" || key == "CFBundleExecutable" || key == "LSRequiresIPhoneOS"
+}
+
+priv fn plist(b: [u8]) -> Map<str,str> {
+    if be(b,0,8) == 0x62706c6973743030 { return binary_plist(b) }
+    let xml = std.bytes.to_str(b) ?? ""
+    let result: Map<str,str> = Map.new()
+    let depth: u64 = 0
+    let key = ""
+    let p: u64 = 0
+    while p < xml.len() {
+        let a = xml.find_from("<",p) ?? xml.len()
+        let z = xml.find_from(">",a) ?? xml.len()
+        if z == xml.len() { break }
+        let tag = xml[a+1..z].trim()
+        p = z+1
+        if tag == "dict" || tag == "array" { depth += 1 }
+        if tag == "/dict" || tag == "/array" {
+            if depth == 0 { break }
+            depth -= 1
+            key = ""
+        }
+        if depth != 1 { continue }
+        if tag == "key" || tag == "string" {
+            let stop = xml.find_from("<",p) ?? xml.len()
+            let value = xml[p..stop].clone()
+            if tag == "key" { key = value.trim() }
+            else if wanted(key) {
+                result.insert(key.clone(),value.replace("&lt;","<").replace("&gt;",">").replace("&quot;","\"").replace("&apos;","'").replace("&amp;","&"))
+                key = ""
+            }
+        } else if tag == "true/" || tag == "true /" || tag == "true" {
+            if wanted(key) { result.insert(key.clone(),"true") }
+            key = ""
+        }
+    }
+    result
+}
+
+struct Entry { name: str, offset: u64, size: u64, raw: u64, method: u64, crc: u64 }
+
+priv fn directory(b: [u8]) -> Vec<Entry> {
+    if b.len() < 22 { return [] }
+    let e = b.len()-22
+    while le(b,e,4) != 0x06054b50 || e+22+le(b,e+20,2) != b.len() {
+        if e == 0 || b.len()-e >= 65557 { return [] }
+        e -= 1
+    }
+    let p = le(b,e+16,4)
+    if p+le(b,e+12,4) != e || le(b,e+4,4) != 0 { return [] }
+    let files: Vec<Entry> = []
+    for _ in 0..le(b,e+10,2) {
+        if le(b,p,4) != 0x02014b50 || p+46 > e { return [] }
+        let a = p+46
+        let z = a+le(b,p+28,2)
+        if z > e { return [] }
+        let name = std.bytes.to_str(b[a..z]) ?? ""
+        if name.starts_with("Payload/") && (le(b,p+8,2) & 1) == 0 {
+            files.push(Entry { name: move name, offset: le(b,p+42,4), size: le(b,p+20,4), raw: le(b,p+24,4), method: le(b,p+10,2), crc: le(b,p+16,4) })
+        }
+        p = z+le(b,p+30,2)+le(b,p+32,2)
+    }
+    if p != e { return [] }
+    files
+}
+
+priv fn extract(b: [u8], f: Entry, limit: u64) -> Vec<u8> {
+    let p = f.offset
+    let a = p+30+le(b,p+26,2)+le(b,p+28,2)
+    if f.raw > limit || !fits(b,a,f.size) || le(b,p,4) != 0x04034b50 || le(b,p+8,2) != f.method || (le(b,p+6,2)&1) != 0 { return [] }
+    if (std.bytes.to_str(b[p+30..p+30+le(b,p+26,2)]) ?? "") != f.name { return [] }
+    let data = b[a..a+f.size]
+    let out: Vec<u8> = []
+    if f.method == 0 && f.raw == f.size { out = data.to_vec() }
+    else if f.method == 8 { out = std.compress.deflate.inflate_raw(data,f.raw) ?? [] }
+    if out.len() != f.raw || std.hash.crc32(out).to_u64() != f.crc { return [] }
+    out
+}
+
+pub fn inspect_ipa_json(bytes: [u8]) -> str {
+    let files = directory(bytes)
+    let root = ""
+    let info: Map<str,str> = Map.new()
+    for f in files {
+        if f.name.ends_with(".app/Info.plist") && f.name.split("/").len() == 3 {
+            root = f.name[0..f.name.len()-10].clone()
+            info = plist(extract(bytes,f,4194304))
+            break
+        }
+    }
+    let exe = info.get("CFBundleExecutable") ?? ""
+    if exe == "" || exe.contains("/") { return "{\"ok\":false,\"error\":\"Missing app or invalid Info.plist\"}" }
+    let js = ""
+    let b: Vec<u8> = []
+    for f in files {
+        if f.name == "$root$exe" { b = thin(extract(bytes,f,134217728)) }
+        if f.name.starts_with(root) && f.name.ends_with("/main.jsbundle") {
+            js = std.bytes.to_str(extract(bytes,f,33554432)) ?? ""
+        }
+    }
+    let .Some(m) = parse_image(b) else { return "{\"ok\":false,\"error\":\"Invalid ARM64 executable\"}" }
+    let code = std.enc.hex_str(b[m.text_offset..m.text_offset+m.text_size])
+    let ios = (info.get("LSRequiresIPhoneOS") ?? "") == "true"
+    let _ = info.remove("LSRequiresIPhoneOS")
+    "{\"ok\":true,\"info\":${std.json.encode(info)},\"LSRequiresIPhoneOS\":$ios,\"macho\":${std.json.encode(m)},\"text_hex\":${std.json.encode(code)},\"main_jsbundle\":${std.json.encode(js)}}"
+}
+
+// Python zipfile and plistlib generated this archive. It contains a deflated
+// universal executable and binary plist, plus a stored UTF-8 RN bundle.
+test "IPA directory, raw deflate, binary plist, universal slice and CRC" {
+    let b = std.enc.hex_decode_vec("504b03041400000008002ba79e5d59a67e33c8000000f50000001a0000005061796c6f61642f4669622e6170702f496e666f2e706c6973744b2ac8c92c2e3130b8c6c8c4ccc2cac6cec1c9c5cd132f20ecece6549a979293ea92595c909358e997989b1a2f20041375ad484d2e2d494cca4116f44c49cd2bc94ccb4c2d8a179082090667e4179584a5161567e6e705971465e6a50375f80407a516966616a5167b0664e4e7a5fa07c70b08f866e665e696e6fa0743556730b831bc6548625060506350b86177f755b05b66525c4a6a995e72625e5962b15e5a6652b0a19e116788a1a99e0187a8b6436851fbacd5ebf71d3acc00068c8c109a819701159c0000504b03041400000008002ba79e5d3600dcaa1c010000bd020000130000005061796c6f61642f4669622e6170702f4669623bf56fd73e060606464606061e0608506060609a0ba499409cf3bfdefe034a303240055880588091010e2481780610c7c787b8468430a000b0320754b1042608cd0ec4ac303560fd25a91525087518e63141d42620f199900d66616840e66a30303448c01c8d04409ef4006209546106fde0cae292d45c7d9fcca4a2c4a24a7db7a2c4dcd4f2fca2ec62fd504fefcc12bd34980084cf04352301ea8e062021cb30fc400353c3252e0686299f9919562930345c4a6462106802d21380985180e1ca0366e1550650f6dfeafd2bff32334c6404f29580589981a9fb2133d3aa47ccccab80f1f3b1f1ffff9007cc8cabfe561f5c718039fe5a5a661217239a7d5ce80e885729367149cdcd6788f777f2728e77f6710c0e8e5789070b0100504b03041400000000002ba79e5d0496677c0f0000000f0000001d0000005061796c6f61642f4669622e6170702f6d61696e2e6a7362756e646c65636f6e736f6c652e6c6f6728343229504b010214031400000008002ba79e5d59a67e33c8000000f50000001a00000000000000000000008001000000005061796c6f61642f4669622e6170702f496e666f2e706c697374504b010214031400000008002ba79e5d3600dcaa1c010000bd0200001300000000000000000000008001000100005061796c6f61642f4669622e6170702f466962504b010214031400000000002ba79e5d0496677c0f0000000f0000001d000000000000000000000080014d0200005061796c6f61642f4669622e6170702f6d61696e2e6a7362756e646c65504b05060000000003000300d4000000970200000000")?
+    let json = inspect_ipa_json(b)
+    assert json.contains("dev.canvas.fib")
+    assert json.contains("Fíb & 🧪")
+    assert json.contains("UIKit")
+    assert json.contains("OBJC_CLASS")
+    assert json.contains("console.log(42)")
+    assert json.contains("\"LSRequiresIPhoneOS\":true")
+    b[60] = b[60] ^ 1
+    assert inspect_ipa_json(b).contains("\"ok\":false")
+    assert directory(b[0..20]).is_empty()
+}
+
+test "XML root metadata ignores nested keys and decodes entities" {
+    let info = plist(std.bytes.of_str("<plist><dict><key>CFBundleDisplayName</key><string>A &amp; B</string><key>nested</key><dict><key>CFBundleDisplayName</key><string>bad</string></dict><key>LSRequiresIPhoneOS</key><true/></dict></plist>"))
+    assert info.get("CFBundleDisplayName")? == "A & B"
+    assert info.get("LSRequiresIPhoneOS")? == "true"
+}
+
+test "UNIXTHREAD uses virtual PC and rejects a PC beyond __text" {
+    let header: Vec<u32> = [
+        0xfeedfacf,0x0100000c,0,2,2,440,0,0,
+        25,152,0x45545f5f,0x5458,0,0,0,1,16384,0,0,0,480,0,7,5,1,0,
+        0x65745f5f,0x7478,0,0,0x45545f5f,0x5458,0,0,472,1,8,0,472,2,0,0,0,0,0,0,
+        5,288,6,68
+    ]
+    let bytes = std.bytes.Bytes.new()
+    for word in header { bytes.push_u32_le(word) }
+    for _ in 0..32 { bytes.push_u64_le(0) }
+    bytes.push_u64_le(0x1000001dc)
+    bytes.push_u64_le(0)
+    bytes.push_u64_le(0)
+    let b = std.bytes.Bytes.into_vec(move bytes)
+    let .Some(m) = parse_image(b) else { assert false; return }
+    assert m.entry_offset == 476
+    b[456] = 224
+    assert parse_image(b).is_none()
+}

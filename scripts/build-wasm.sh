@@ -11,17 +11,17 @@ fi
 mkdir -p .scratch
 stage=$(mktemp -d "$PWD/.scratch/wasm.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
-cp src/swift_*.blood "$stage/"
-sed -E 's/^pub fn ([a-z_]+_json)\(/@export("\1") pub fn \1(/' src/wasm_entry.blood > "$stage/main.blood"
+cp src/ipa_loader.blood src/arm64_emu.blood src/swift_*.blood "$stage/"
+sed -E 's/^pub fn ([a-z0-9_]+_json)\(/@export("\1") pub fn \1(/' src/wasm_entry.blood > "$stage/main.blood"
 cat > "$stage/package.blood" <<'PACKAGE'
 Package {
     name: "wasm_entry"
     version: "0.1.0"
-    ffi: Ffi { symbols: ["compile_json", "transpile_json", "dispatch_action_json"] }
+    ffi: Ffi { symbols: ["compile_json", "transpile_json", "dispatch_action_json", "inspect_ipa_json", "run_arm64_macho_json", "run_arm64_sensor_json"] }
 }
 PACKAGE
 (cd "$stage" && "$BLOOD" build --target wasm32-unknown-unknown --emit cdylib --opt s -o ios_canvas.wasm)
-if [ "$(wc -c < "$stage/ios_canvas.wasm")" -ge 4000000 ]; then
+if [ "$(wc -c < "$stage/ios_canvas.wasm")" -ge 2000000 ]; then
     echo "ios_canvas.wasm exceeds the size budget" >&2
     exit 1
 fi
