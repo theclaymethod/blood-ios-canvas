@@ -21,6 +21,10 @@ const ROUTE_OPFS: u32 = 18
 const ROUTE_CHAT: u32 = 16
 const ROUTE_CHAT_STATUS: u32 = 17
 
+const ROUTE_UNKERNEL: u32 = 19
+const ROUTE_SDK: u32 = 20
+const ROUTE_CORE: u32 = 21
+const ROUTE_LINUX: u32 = 22
 const CHAT_WORKERS: u64 = 2
 const CHAT_QUEUE: u64 = 8
 
@@ -176,6 +180,8 @@ priv fn state_reply(w: Workspace) -> http.Response {
 priv fn asset_reply(path: str, content_type: str) -> http.Response needs { std.sys.Fs } {
     try {
         http.Response.bytes(200, std.sys.Fs.read(path)?).with_content_type(content_type).with_header("Cache-Control", "no-cache")
+            .with_header("Cross-Origin-Opener-Policy", "same-origin")
+            .with_header("Cross-Origin-Embedder-Policy", "require-corp")
     } catch {
         std.sys.IoError { .. } => http.Response.text(404, "$path not found\n"),
     }
@@ -295,6 +301,10 @@ pub layer Canvas(move workspace: Workspace, codex: codex_chat.Codex): http.App n
     let shared: Shared<Mutex<Workspace>> = Shared.new_mutex(move workspace)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/unkernel-x86sim.js", ROUTE_UNKERNEL)?
+        b.add(.Get, "/unkernel-assets/web.mjs", ROUTE_SDK)?
+        b.add(.Get, "/unkernel-assets/_chunks/core.mjs", ROUTE_CORE)?
+        b.add(.Get, "/unkernel-assets/unkernel.wasm", ROUTE_LINUX)?
         b.add(.Get, "/", ROUTE_INDEX)?
         b.add(.Get, "/styles.css", ROUTE_STYLES)?
         b.add(.Get, "/app.js", ROUTE_SCRIPT)?
@@ -320,6 +330,10 @@ pub layer Canvas(move workspace: Workspace, codex: codex_chat.Codex): http.App n
         if http.unmatched_response(req) is .Some(answer) { return answer }
         match req.route_id {
             ROUTE_INDEX => asset_reply("web/index.html", "text/html; charset=utf-8"),
+            ROUTE_UNKERNEL => asset_reply("web/unkernel-x86sim.js", "text/javascript"),
+            ROUTE_SDK => asset_reply(".scratch/unkernel-cache/web.mjs", "text/javascript"),
+            ROUTE_CORE => asset_reply(".scratch/unkernel-cache/_chunks/core.mjs", "text/javascript"),
+            ROUTE_LINUX => asset_reply(".scratch/unkernel-cache/unkernel.wasm", "application/wasm"),
             ROUTE_STYLES => asset_reply("web/styles.css", "text/css; charset=utf-8"),
             ROUTE_SCRIPT => asset_reply("web/app.js", "text/javascript; charset=utf-8"),
             ROUTE_SQLITE_RT => asset_reply("web/sqlite-runtime.js", "text/javascript; charset=utf-8"),

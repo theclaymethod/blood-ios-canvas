@@ -66,6 +66,9 @@ pub fn inspect_ipa_json(input: [u8], mut output: [u8]) -> u32 {
 
 pub fn run_arm64_macho_json(input: [u8], max_steps: u64, mut output: [u8]) -> u32 {
     provide { std.sys.Clock.Fixed } {
+        if input.len() >= 4 && ipa_loader.le(input,0,4) == 0x04034b50 {
+            return write_json(arm64_emu.run_arm64_macho_json(ipa_loader.executable(input), max_steps), mut output)
+        }
         write_json(arm64_emu.run_arm64_macho_json(input, max_steps), mut output)
     }
 }

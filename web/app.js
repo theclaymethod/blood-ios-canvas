@@ -2442,6 +2442,15 @@ function setMode(mode) {
   if (mode === 'test' && activeInstance()?.state) select(null);
 }
 
+markChoice($('#runtime'), 'blood');
+bindChoices($('#runtime'), (mode) => {
+  const linux = mode === 'unkernel';
+  markChoice($('#runtime'), mode);
+  document.body.classList.toggle('linux-mode', linux);
+  $('.workspace').hidden = linux;
+  $('#linux').hidden = !linux;
+  if (linux) window.openLinuxConsole();
+});
 bindChoices($('#modes'), (mode) => {
   setMode(mode);
   if (mode === 'debug') setTab('console');
@@ -2575,6 +2584,7 @@ $$('dialog').forEach((dialog) => dialog.addEventListener('click', (event) => {
 }));
 
 document.addEventListener('keydown', (event) => {
+  if (!$('#linux').hidden) return;
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
     event.preventDefault();
     run();
