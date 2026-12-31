@@ -178,7 +178,11 @@ export default function App(props: { sensors?: Sensors }) {
   const motion = Math.min(Math.abs(force - 1) / 1.5, 1);
 
   return (
-    <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+    <ScrollView
+      style={styles.screen}
+      contentContainerStyle={styles.content}
+      contentInsetAdjustmentBehavior="automatic"
+    >
       <Text style={styles.title}>Stride</Text>
       <Text style={styles.device}>{deviceLine(sensors)}</Text>
 
