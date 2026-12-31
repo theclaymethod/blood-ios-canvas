@@ -17,6 +17,11 @@ const ROUTE_WEBMCP: u32 = 12
 const ROUTE_WASM: u32 = 13
 const ROUTE_RN_APP: u32 = 14
 const ROUTE_RN_MANIFEST: u32 = 15
+const ROUTE_CHAT: u32 = 16
+const ROUTE_CHAT_STATUS: u32 = 17
+
+const CHAT_WORKERS: u64 = 2
+const CHAT_QUEUE: u64 = 8
 
 @derive(http.Query)
 struct StateQuery { file: Option<str> }
@@ -231,7 +236,61 @@ priv fn patch_reply(w: Workspace) -> http.Response {
     }
 }
 
-pub layer Canvas(move workspace: Workspace): http.App needs { std.sys.Fs, std.sys.Clock } {
+/// Refuses other sites' pages, which could otherwise spend the user's Codex quota through this port.
+priv fn from_this_origin(req: http.Request) -> bool {
+    let .Some(origin) = req.header("Origin") else { return true }
+    let host = req.header("Host") ?? ""
+    origin == "http://$host" || origin == "https://$host"
+}
+
+priv fn chat_reply(codex: codex_chat.Codex, req: http.Request) -> http.Response needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if !from_this_origin(req) { return chat_error(403, "Chat only answers the canvas page itself") }
+    try {
+        let request = std.json.decode<codex_chat.ChatRequest>(std.bytes.to_str(req.body_bytes())?)?
+        http.Response.json(200, codex.chat(request)?)
+    } catch {
+        std.Malformed { .. } => chat_error(400, "The request is not valid UTF-8"),
+        std.json.Bad { .. } => chat_error(400, "Expected JSON { prompt, project, active_file, file_content, mode }"),
+        codex_chat.ChatError { status, message } => chat_error(status, message),
+    }
+}
+
+priv fn chat_error(status: u16, message: str) -> http.Response {
+    http.Response.json(status, codex_chat.failed_reply(message))
+}
+
+/// Answers chat off the serving thread, so the canvas stays live while Codex thinks.
+priv layer ChatWorker(codex: codex_chat.Codex): http.WorkerHandler needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(chat_reply(codex, req))
+    }
+}
+
+/// Serves the canvas on 127.0.0.1:`port` until a signal arrives.
+pub fn serve(port: u16, move workspace: Workspace, codex: codex_chat.Codex, signals: std.sys.SignalWatcher) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    let pool = http.WorkerPool.new(http.WorkerConfig { workers: CHAT_WORKERS, offload: http.OffloadOptions { max_in_flight: CHAT_QUEUE } })?
+    defer pool.release()
+    let (bound, handle) = http.BoundServer.bind(http.ServerConfig { port })?
+    defer handle.release()
+    let bound_port = bound.port()
+    std.sys.Stdio.eprintln("iOS canvas: http://127.0.0.1:$bound_port")
+    provide { http.Ticker.None, http.SseHub.None, http.PipeLane.None, ChatWorker(codex) } {
+        scope {
+            let workers = fork { pool.run() }
+            defer {
+                pool.close()
+                workers.join_ok()
+            }
+            provide { http.WorkerLane.FromPool(pool), Canvas(move workspace, codex) } {
+                provide { http.Exchange.FromApp } { bound.run_on_signals(signals)? }
+            }
+            // A running Codex child would hold the scope open for minutes after the user quit.
+            if pool.in_flight() > 0 { std.sys.Process.exit(0) }
+        }
+    }
+}
+
+pub layer Canvas(move workspace: Workspace, codex: codex_chat.Codex): http.App needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let shared: Shared<Mutex<Workspace>> = Shared.new_mutex(move workspace)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -251,6 +310,8 @@ pub layer Canvas(move workspace: Workspace): http.App needs { std.sys.Fs, std.sy
         b.add(.Post, "/api/reset", ROUTE_RESET)?
         b.add(.Get, "/api/patch", ROUTE_PATCH)?
         b.add(.Post, "/api/project", ROUTE_PROJECT)?
+        b.add_with_plan(.Post, "/api/chat", ROUTE_CHAT, .Worker {})?
+        b.add(.Get, "/api/chat/status", ROUTE_CHAT_STATUS)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -275,6 +336,8 @@ pub layer Canvas(move workspace: Workspace): http.App needs { std.sys.Fs, std.sy
             }),
             ROUTE_PATCH => Shared.with_mutex(shared, { w => patch_reply(w) }),
             ROUTE_PROJECT => Shared.with_mutex(shared, { mut w => switch_reply(mut w, req) }),
+            ROUTE_CHAT => chat_reply(codex, req),
+            ROUTE_CHAT_STATUS => http.Response.json(200, codex.status()),
             _ => http.Response.status(404),
         }
     }
