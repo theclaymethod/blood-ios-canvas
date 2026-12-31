@@ -1,0 +1,260 @@
+/// The canvas web server: static assets from `web/` and the JSON API over the sample projects.
+namespace server
+
+const ROUTE_INDEX: u32 = 0
+const ROUTE_STYLES: u32 = 1
+const ROUTE_SCRIPT: u32 = 2
+const ROUTE_STATE: u32 = 3
+const ROUTE_FILE: u32 = 4
+const ROUTE_ACTION: u32 = 5
+const ROUTE_RESET: u32 = 6
+const ROUTE_PATCH: u32 = 7
+const ROUTE_PROJECT: u32 = 8
+
+@derive(http.Query)
+struct StateQuery { file: Option<str> }
+
+@derive(std.Json)
+struct FileEdit { content: str }
+
+@derive(std.Json)
+struct ActionCall {
+    action_id: str
+    payload: Option<str>
+}
+
+@derive(std.Json)
+struct ProjectChoice { name: str }
+
+@derive(std.Json)
+struct PatchReply { ok: bool, patch: str }
+
+@derive(std.Json)
+struct ErrorReply { ok: bool, error: str }
+
+/// The sample projects, which one is open, and the engine's output for it.
+pub struct Workspace {
+    projects: Vec<store.ProjectStore>
+    open_at: u64
+    compiled: swift_ast.CompileResult
+    /// The active file in each target language, as one JSON object.
+    targets_json: str
+}
+
+/// Opens `first`, or the first project when there is none by that name.
+pub fn Workspace.open(move projects: Vec<store.ProjectStore>, first: str) -> Workspace needs { std.sys.Clock } {
+    let open_at = projects.find_index({ p => p.name == first }) ?? 0
+    seed(mut projects[open_at])
+    let compiled = compile(projects[open_at])
+    let targets_json = transpile(projects[open_at])
+    Workspace { projects, open_at, compiled, targets_json }
+}
+
+priv fn seed(mut project: store.ProjectStore) {
+    let sources = project.sources()
+    swift_render.seed_state(sources, mut project.state)
+}
+
+priv fn compile(project: store.ProjectStore) -> swift_ast.CompileResult needs { std.sys.Clock } {
+    let result = swift_render.compile_project(project.sources(), project.state, "")
+    result.hierarchy_json = checked_json("hierarchy", result.hierarchy_json, mut result.diagnostics)
+    result.ast_json = checked_json("ast", result.ast_json, mut result.diagnostics)
+    result.state_json = checked_json("state", result.state_json, mut result.diagnostics)
+    result
+}
+
+priv fn transpile(project: store.ProjectStore) -> str {
+    swift_transpiler.transpile_targets_json(project.active_file, project.active_content())
+}
+
+/// Keeps one malformed engine section from breaking the whole reply.
+priv fn checked_json(section: str, json: str, mut diagnostics: Vec<str>) -> str {
+    if (try std.json.Doc.parse(json)).is_ok() { return json.clone() }
+    diagnostics.push("Engine produced invalid $section JSON")
+    "null"
+}
+
+priv fn Workspace.refresh(mut w: Workspace) needs { std.sys.Clock } {
+    w.compiled = compile(w.projects[w.open_at])
+}
+
+priv fn Workspace.refresh_sources(mut w: Workspace) needs { std.sys.Clock } {
+    w.refresh()
+    w.targets_json = transpile(w.projects[w.open_at])
+}
+
+/// Opens another project, keeping the edits and state of the one being left.
+pub fn Workspace.switch_to(mut w: Workspace, name: str) needs { std.sys.Clock } fails { NotFound } {
+    w.open_at = w.projects.find_index({ p => p.name == name }) ?? fail NotFound {}
+    seed(mut w.projects[w.open_at])
+    w.refresh_sources()
+}
+
+/// Makes `name` the active file, which the transpiled targets follow.
+pub fn Workspace.show_file(mut w: Workspace, name: str) fails { NotFound } {
+    w.projects[w.open_at].activate(name)?
+    w.targets_json = transpile(w.projects[w.open_at])
+}
+
+pub fn Workspace.edit(mut w: Workspace, name: str, move content: str) needs { std.sys.Clock } fails { NotFound } {
+    w.projects[w.open_at].edit(name, move content)?
+    w.refresh_sources()
+}
+
+pub fn Workspace.act(mut w: Workspace, action_id: str, payload: str) needs { std.sys.Clock } {
+    let lines = swift_eval.dispatch_action(action_id, payload, mut w.projects[w.open_at].state)
+    w.projects[w.open_at].log(move lines)
+    w.refresh()
+}
+
+pub fn Workspace.reset(mut w: Workspace) needs { std.sys.Clock } {
+    w.projects[w.open_at].reset()
+    seed(mut w.projects[w.open_at])
+    w.refresh_sources()
+}
+
+pub fn Workspace.state_json(w: Workspace) -> str fails { std.json.Bad } {
+    let project: view store.ProjectStore = w.projects[w.open_at]
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_bool("ok", true)
+    out.field_str("project_name", project.name)
+    out.key("projects")
+    out.begin_array()
+    for p in w.projects { out.str(p.name) }
+    out.end_array()
+    out.field_str("branch", project.branch)
+    out.key("files")
+    out.begin_array()
+    for f in project.files {
+        out.begin_object()
+        out.field_str("name", f.name)
+        out.field_str("content", f.content)
+        out.field_bool("modified", f.modified())
+        out.end_object()
+    }
+    out.end_array()
+    out.field_str("active_file", project.active_file)
+    out.field_str("html", w.compiled.html)
+    out.field_raw("hierarchy", w.compiled.hierarchy_json)?
+    out.field_raw("ast", w.compiled.ast_json)?
+    out.field_raw("state", w.compiled.state_json)?
+    out.field("diagnostics", w.compiled.diagnostics)
+    out.field("console", project.console)
+    out.field_f64("compile_ms", w.compiled.compile_ms)
+    out.field_f64("render_ms", w.compiled.render_ms)
+    out.field_raw("targets", w.targets_json)?
+    out.end_object()
+    out.finish()
+}
+
+priv fn error_reply(status: u16, error: str) -> http.Response {
+    http.Response.json(status, ErrorReply { ok: false, error: error.clone() })
+}
+
+priv fn state_reply(w: Workspace) -> http.Response {
+    try {
+        http.Response.text(200, w.state_json()?).with_content_type("application/json").with_header("Cache-Control", "no-store")
+    } catch {
+        std.json.Bad { .. } => error_reply(500, "Could not encode the project state"),
+    }
+}
+
+priv fn asset_reply(path: str, content_type: str) -> http.Response needs { std.sys.Fs } {
+    try {
+        http.Response.bytes(200, std.sys.Fs.read(path)?).with_content_type(content_type).with_header("Cache-Control", "no-cache")
+    } catch {
+        std.sys.IoError { .. } => http.Response.text(404, "$path not found\n"),
+    }
+}
+
+priv fn view_reply(mut w: Workspace, req: http.Request) -> http.Response {
+    try {
+        let query = http.parse_query<StateQuery>(std.bytes.to_str(req.query())?)?
+        if query.file is .Some(name) { w.show_file(name)? }
+        state_reply(w)
+    } catch {
+        NotFound { .. } => error_reply(404, "No such file in this project"),
+        _ => error_reply(400, "The query string is not valid"),
+    }
+}
+
+priv fn edit_reply(mut w: Workspace, req: http.Request) -> http.Response needs { std.sys.Clock } {
+    try {
+        let name = ""
+        std.url.decode_segment(req.param(0) ?? "", mut name)?
+        let edit = std.json.decode<FileEdit>(std.bytes.to_str(req.body_bytes())?)?
+        w.edit(name, edit.content.clone())?
+        state_reply(w)
+    } catch {
+        NotFound { .. } => error_reply(404, "No such file in this project"),
+        std.Malformed { .. } => error_reply(400, "The request is not valid UTF-8"),
+        std.json.Bad { .. } => error_reply(400, "Expected JSON { content }"),
+    }
+}
+
+priv fn action_reply(mut w: Workspace, req: http.Request) -> http.Response needs { std.sys.Clock } {
+    try {
+        let call = std.json.decode<ActionCall>(std.bytes.to_str(req.body_bytes())?)?
+        w.act(call.action_id, call.payload ?? "")
+        state_reply(w)
+    } catch {
+        std.Malformed { .. } => error_reply(400, "The request is not valid UTF-8"),
+        std.json.Bad { .. } => error_reply(400, "Expected JSON { action_id, payload }"),
+    }
+}
+
+priv fn switch_reply(mut w: Workspace, req: http.Request) -> http.Response needs { std.sys.Clock } {
+    try {
+        let choice = std.json.decode<ProjectChoice>(std.bytes.to_str(req.body_bytes())?)?
+        w.switch_to(choice.name)?
+        state_reply(w)
+    } catch {
+        NotFound { .. } => error_reply(404, "No such project"),
+        std.Malformed { .. } => error_reply(400, "The request is not valid UTF-8"),
+        std.json.Bad { .. } => error_reply(400, "Expected JSON { name }"),
+    }
+}
+
+priv fn patch_reply(w: Workspace) -> http.Response {
+    try {
+        http.Response.json(200, PatchReply { ok: true, patch: w.projects[w.open_at].export_patch()? })
+    } catch {
+        std.Malformed { .. } => error_reply(500, "Could not build the patch"),
+    }
+}
+
+pub layer Canvas(move workspace: Workspace): http.App needs { std.sys.Fs, std.sys.Clock } {
+    let shared: Shared<Mutex<Workspace>> = Shared.new_mutex(move workspace)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", ROUTE_INDEX)?
+        b.add(.Get, "/styles.css", ROUTE_STYLES)?
+        b.add(.Get, "/app.js", ROUTE_SCRIPT)?
+        b.add(.Get, "/api/state", ROUTE_STATE)?
+        b.add(.Put, "/api/files/{name}", ROUTE_FILE)?
+        b.add(.Post, "/api/action", ROUTE_ACTION)?
+        b.add(.Post, "/api/reset", ROUTE_RESET)?
+        b.add(.Get, "/api/patch", ROUTE_PATCH)?
+        b.add(.Post, "/api/project", ROUTE_PROJECT)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id {
+            ROUTE_INDEX => asset_reply("web/index.html", "text/html; charset=utf-8"),
+            ROUTE_STYLES => asset_reply("web/styles.css", "text/css; charset=utf-8"),
+            ROUTE_SCRIPT => asset_reply("web/app.js", "text/javascript; charset=utf-8"),
+            ROUTE_STATE => Shared.with_mutex(shared, { mut w => view_reply(mut w, req) }),
+            ROUTE_FILE => Shared.with_mutex(shared, { mut w => edit_reply(mut w, req) }),
+            ROUTE_ACTION => Shared.with_mutex(shared, { mut w => action_reply(mut w, req) }),
+            ROUTE_RESET => Shared.with_mutex(shared, { mut w =>
+                w.reset()
+                state_reply(w)
+            }),
+            ROUTE_PATCH => Shared.with_mutex(shared, { w => patch_reply(w) }),
+            ROUTE_PROJECT => Shared.with_mutex(shared, { mut w => switch_reply(mut w, req) }),
+            _ => http.Response.status(404),
+        }
+    }
+}

@@ -1,0 +1,132 @@
+/// Swift projects: their files on load and as edited, the app's reactive state and its console.
+namespace store
+
+const MAX_CONSOLE_LINES: u64 = 500
+const PATCH_CONTEXT_LINES: u64 = 3
+const PREFERRED_FILE: str = "ContentView.swift"
+
+pub struct NoSwiftFiles { pub dir: str }
+
+pub struct ProjectFile {
+    pub name: str
+    pub original: str
+    pub content: str
+}
+
+pub fn ProjectFile.modified(f: ProjectFile) -> bool { f.content != f.original }
+
+pub struct ProjectStore {
+    pub name: str
+    pub dir: str
+    pub branch: str
+    pub files: Vec<ProjectFile>
+    pub active_file: str
+    pub state: Map<str, str>
+    pub console: Vec<str>
+}
+
+/// Loads every folder of `root` that holds `.swift` files as a project, sorted by name.
+pub fn load_projects(root: str, branch: str) -> Vec<ProjectStore> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, NoSwiftFiles } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(root)? {
+        if entry.kind is .Dir { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    let projects: Vec<ProjectStore> = []
+    for name in names {
+        let dir = std.path.join(root, name)
+        let files = load_files(dir)?
+        if !files.is_empty() {
+            let active_file = default_file(files)
+            projects.push(ProjectStore {
+                name: name.clone(),
+                dir,
+                branch: branch.clone(),
+                files,
+                active_file,
+                state: Map.new(),
+                console: [],
+            })
+        }
+    }
+    if projects.is_empty() { fail NoSwiftFiles { dir: root.clone() } }
+    projects
+}
+
+/// Reads the `.swift` files directly inside `dir`, sorted by name.
+priv fn load_files(dir: str) -> Vec<ProjectFile> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind is .File && entry.name.ends_with(".swift") { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    let files: Vec<ProjectFile> = []
+    for name in names {
+        let text = std.sys.Fs.read_text(std.path.join(dir, name))?
+        files.push(ProjectFile { name: name.clone(), original: text.clone(), content: text })
+    }
+    files
+}
+
+priv fn default_file(files: Vec<ProjectFile>) -> str {
+    for f in files {
+        if f.name == PREFERRED_FILE { return f.name.clone() }
+    }
+    files[0].name.clone()
+}
+
+priv fn ProjectStore.index_of(p: ProjectStore, name: str) -> u64 fails { NotFound } {
+    p.files.find_index({ f => f.name == name }) ?? fail NotFound {}
+}
+
+/// Makes `name` the file open in the editor.
+pub fn ProjectStore.activate(mut p: ProjectStore, name: str) fails { NotFound } {
+    let _ = p.index_of(name)?
+    p.active_file = name.clone()
+}
+
+pub fn ProjectStore.active_content(p: ProjectStore) -> str {
+    for f in p.files {
+        if f.name == p.active_file { return f.content.clone() }
+    }
+    ""
+}
+
+/// Replaces the text of an existing file and makes it the active one.
+pub fn ProjectStore.edit(mut p: ProjectStore, name: str, move content: str) fails { NotFound } {
+    let at = p.index_of(name)?
+    p.files[at].content = content
+    p.active_file = name.clone()
+}
+
+/// Restores the files as loaded and clears the app state and console.
+pub fn ProjectStore.reset(mut p: ProjectStore) {
+    for f in mut p.files { f.content = f.original.clone() }
+    p.active_file = default_file(p.files)
+    p.state = Map.new()
+    p.console = []
+}
+
+/// Appends console lines, dropping the oldest past `MAX_CONSOLE_LINES`.
+pub fn ProjectStore.log(mut p: ProjectStore, move lines: Vec<str>) {
+    p.console.append_move(move lines)
+    let count = p.console.len()
+    if count > MAX_CONSOLE_LINES { p.console = p.console.slice(count - MAX_CONSOLE_LINES, count) }
+}
+
+pub fn ProjectStore.sources(p: ProjectStore) -> Vec<swift_ast.SourceFile> {
+    [swift_ast.SourceFile { name: f.name.clone(), content: f.content.clone() } for f in p.files]
+}
+
+/// One unified diff of every modified file, with paths `git apply` accepts. Empty when none changed.
+pub fn ProjectStore.export_patch(p: ProjectStore) -> str fails { std.Malformed } {
+    let patch = std.bytes.Bytes.new()
+    for f in p.files {
+        if f.modified() {
+            let path = std.path.join(p.dir, f.name)
+            let hunk = diff.format_unified(std.bytes.of_str(f.original), std.bytes.of_str(f.content), "a/$path", "b/$path", PATCH_CONTEXT_LINES)
+            patch.push_bytes(hunk.view_of())
+        }
+    }
+    patch.to_str()?
+}
