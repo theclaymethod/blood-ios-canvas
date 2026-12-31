@@ -1,0 +1,259 @@
+/// Typed SwiftUI syntax tree, plus the resolved view tree the renderer consumes.
+namespace swift_ast
+
+@derive(Eq)
+pub struct SourceFile {
+    pub name: str
+    pub content: str
+}
+
+@derive(Copy, Eq)
+pub struct Pos {
+    pub file: u64
+    pub line: u64
+    pub col: u64
+}
+
+/// Byte range in the file named by the expression's `Pos`.
+@derive(Copy, Eq)
+pub struct Span {
+    pub from: u64
+    pub to: u64
+}
+
+pub const NONE: u64 = 0xffff_ffff
+
+pub struct CallArg {
+    pub label: str
+    pub expr: u64
+}
+
+pub enum StrPart {
+    Lit { text: str }
+    Hole { expr: u64 }
+}
+
+pub enum ExprKind {
+    Nil
+    Bool { on: bool }
+    Int { n: i64 }
+    Double { n: f64 }
+    Text { parts: Vec<StrPart> }
+    Ident { name: str }
+    Binding { name: str }
+    Implicit { name: str }
+    Member { base: u64, name: str, dot: u64 }
+    Call { callee: u64, args: Vec<CallArg> }
+    Index { base: u64, at: u64 }
+    Array { items: Vec<u64> }
+    Closure { params: Vec<str>, body: Vec<u64> }
+    Unary { op: str, rhs: u64 }
+    Binary { op: str, lhs: u64, rhs: u64 }
+    Ternary { cond: u64, yes: u64, no: u64 }
+    KeyPath { path: str }
+    Unwrap { base: u64 }
+}
+
+pub struct Expr {
+    pub kind: ExprKind
+    pub pos: Pos
+    pub span: Span
+}
+
+/// One clause of an `if` or `guard` list: a condition, or `let name = expr`.
+pub struct Clause {
+    pub bind: str
+    pub expr: u64
+}
+
+pub struct SwitchCase {
+    pub patterns: Vec<u64>
+    pub body: Vec<u64>
+}
+
+pub enum StmtKind {
+    Let { name: str, ty: str, value: u64 }
+    Assign { op: str, target: u64, value: u64 }
+    If { clauses: Vec<Clause>, yes: Vec<u64>, no: Vec<u64> }
+    Guard { clauses: Vec<Clause>, otherwise: Vec<u64> }
+    Switch { subject: u64, cases: Vec<SwitchCase> }
+    For { name: str, seq: u64, body: Vec<u64> }
+    Return { value: u64 }
+    Expr { value: u64 }
+}
+
+pub struct Stmt {
+    pub kind: StmtKind
+    pub pos: Pos
+}
+
+/// A stored property. `wrapper` is `State`, `Binding`, `Published`, ... or empty.
+pub struct StateVar {
+    pub name: str
+    pub wrapper: str
+    pub ty: str
+    pub value: u64
+    pub is_static: bool
+    pub pos: Pos
+}
+
+/// A function, or a computed property when `is_property` is set.
+pub struct SwiftFunc {
+    pub name: str
+    pub params: Vec<Param>
+    pub ret: str
+    pub body: Vec<u64>
+    pub is_property: bool
+    pub is_static: bool
+    pub pos: Pos
+}
+
+pub struct Param {
+    pub label: str
+    pub name: str
+    pub ty: str
+    pub value: u64
+}
+
+pub struct EnumCase {
+    pub name: str
+    pub raw: u64
+}
+
+/// Any nominal declaration: `struct`, `class` or `enum`.
+pub struct SwiftStruct {
+    pub kind: str
+    pub name: str
+    pub conforms: Vec<str>
+    pub props: Vec<StateVar>
+    pub funcs: Vec<SwiftFunc>
+    pub cases: Vec<EnumCase>
+    pub broken: bool
+    pub pos: Pos
+}
+
+/// A parsed project. Expressions and statements live in arenas and refer to each other by index.
+pub struct Program {
+    pub files: Vec<str>
+    pub sources: Vec<str>
+    pub exprs: Vec<Expr>
+    pub stmts: Vec<Stmt>
+    pub types: Vec<SwiftStruct>
+    pub type_index: Map<str, u64>
+    pub globals: Vec<StateVar>
+    pub diagnostics: Vec<str>
+}
+
+pub fn Program.new() -> Program {
+    Program {
+        files: []
+        sources: []
+        exprs: []
+        stmts: []
+        types: []
+        type_index: Map.new()
+        globals: []
+        diagnostics: []
+    }
+}
+
+pub fn Program.report(mut p: Program, pos: Pos, level: str, message: str) {
+    let file = p.files.get_cloned(pos.file) ?? "?"
+    let line = "$file:${pos.line}:${pos.col}: $level: $message"
+    if !p.diagnostics.contains(line) { p.diagnostics.push(line) }
+}
+
+/// A resolved argument value.
+pub enum Value {
+    Nil
+    Bool { on: bool }
+    Int { n: i64 }
+    Double { n: f64 }
+    Text { s: str }
+    /// `.leading`, `Tab.home` or `.system(size: 14)`.
+    Case { ty: str, name: str, args: Vec<Arg> }
+    Array { items: Vec<Value> }
+    Object { ty: str, fields: Vec<Field> }
+    /// The shared instance of an observable class.
+    Store { ty: str }
+    Binding { key: str, value: Vec<Value> }
+    /// A color or gradient as a CSS value.
+    Paint { css: str, name: str }
+    View { node: ViewNode }
+    Closure { expr: u64, scope: Vec<Local>, owner: Vec<Value> }
+    TypeRef { name: str }
+}
+
+pub struct Local {
+    pub name: str
+    pub value: Value
+}
+
+/// `key` names the runtime state entry behind the field, or is empty.
+pub struct Field {
+    pub name: str
+    pub key: str
+    pub ty: str
+    pub value: Value
+}
+
+pub struct Arg {
+    pub label: str
+    pub value: Value
+}
+
+pub struct Modifier {
+    pub name: str
+    pub args: Vec<Arg>
+    pub source: str
+    pub pos: Pos
+}
+
+/// A view after evaluation: every argument is a value and every child is concrete.
+pub struct ViewNode {
+    pub name: str
+    pub detail: str
+    pub custom: bool
+    pub action: str
+    /// State key an input edits, or that a button's action reads.
+    pub binds: str
+    pub args: Vec<Arg>
+    pub modifiers: Vec<Modifier>
+    pub children: Vec<ViewNode>
+    pub pos: Pos
+}
+
+pub fn ViewNode.new(name: str, pos: Pos) -> ViewNode {
+    ViewNode {
+        name: name.clone()
+        detail: ""
+        custom: false
+        action: ""
+        binds: ""
+        args: []
+        modifiers: []
+        children: []
+        pos: pos
+    }
+}
+
+pub struct HierarchyNode {
+    pub id: str
+    pub name: str
+    pub detail: str
+    pub file: str
+    pub line: u64
+    pub custom: bool
+    pub modifiers: Vec<str>
+    pub children: Vec<HierarchyNode>
+}
+
+pub struct CompileResult {
+    pub html: str
+    pub hierarchy_json: str
+    pub ast_json: str
+    pub diagnostics: Vec<str>
+    pub compile_ms: f64
+    pub render_ms: f64
+    pub state_json: str
+}

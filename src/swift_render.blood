@@ -1,0 +1,1297 @@
+/// Lays out evaluated SwiftUI views as HTML and reports the matching hierarchy.
+namespace swift_render
+
+/// How the parent places a child, which decides how the child claims free space.
+@derive(Copy, Eq)
+priv enum Axis {
+    Row
+    Column
+    Stack
+    ScrollColumn
+    ScrollRow
+    Rows
+    Grid
+}
+
+/// JSON readers commonly stop at 128 levels, and each view or AST node adds two.
+const MAX_NESTING: u64 = 56
+
+priv struct Painter {
+    depth: u64
+    files: Vec<str>
+    next: u64
+    images: Vec<str>
+    /// (state key, node id) of every text input.
+    inputs: Vec<(str, str)>
+    scheme: str
+    /// Source of the innermost `.buttonStyle(...)` around the current view.
+    button_style: str
+    notes: Vec<swift_eval.Note>
+}
+
+/// Finished markup for one view and the free space it asks for.
+priv struct Block {
+    html: str
+    wide: bool
+    tall: bool
+    /// Background of a view that fills its parent, or empty.
+    paint: str
+    tree: swift_ast.HierarchyNode
+}
+
+/// One element of a view. Modifiers fill the innermost layer until SwiftUI order needs a new one.
+priv struct Layer {
+    tag: str
+    css: str
+    attrs: str
+    body: str
+    font: str
+    weight: str
+    pad: [f64; 4]
+    rank: u64
+    wide: bool
+    tall: bool
+    fixed: bool
+    /// Paints its whole box, so sizes apply to it directly.
+    solid: bool
+    painted: bool
+    paint: str
+    moved: bool
+    column: bool
+    void: bool
+}
+
+priv fn Layer.new(tag: str) -> Layer {
+    Layer {
+        tag: tag.clone()
+        css: ""
+        attrs: ""
+        body: ""
+        font: ""
+        weight: ""
+        pad: [0.0, 0.0, 0.0, 0.0]
+        rank: 0
+        wide: false
+        tall: false
+        fixed: false
+        solid: false
+        painted: false
+        paint: ""
+        moved: false
+        column: false
+        void: false
+    }
+}
+
+pub fn escape_html(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        match c {
+            '&' => out.push_str("&amp;")
+            '<' => out.push_str("&lt;")
+            '>' => out.push_str("&gt;")
+            '"' => out.push_str("&quot;")
+            '\'' => out.push_str("&#39;")
+            _ => out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// A CSS number with at most two decimals.
+priv fn num(n: f64) -> str {
+    if n.is_nan() || n.is_infinite() { return "0" }
+    let r = (std.f64.clamp(n, -100000.0, 100000.0) * 100.0).round().to_i64()
+    if r % 100 == 0 { return "${r / 100}" }
+    "${r.to_f64() / 100.0}"
+}
+
+priv fn named(args: Vec<swift_ast.Arg>, label: str) -> Option<swift_ast.Value> {
+    for a in args { if a.label == label { return .Some(a.value.clone()) } }
+    .None
+}
+
+priv fn number_arg(args: Vec<swift_ast.Arg>, label: str, fallback: f64) -> f64 {
+    if named(args, label) is .Some(v) { return swift_eval.to_num(v) }
+    fallback
+}
+
+priv fn case_arg(args: Vec<swift_ast.Arg>, label: str, fallback: str) -> str {
+    if named(args, label) is .Some(v) { return swift_eval.show(v) }
+    fallback.clone()
+}
+
+priv fn has_mod(node: swift_ast.ViewNode, name: str) -> bool {
+    for m in node.modifiers { if m.name == name { return true } }
+    false
+}
+
+/// Custom views and `ForEach` add no box of their own.
+priv fn is_transparent(node: swift_ast.ViewNode) -> bool {
+    (node.custom || node.name == "ForEach" || node.name == "Group" || node.name == "Section") && !draws(node)
+}
+
+priv fn draws(node: swift_ast.ViewNode) -> bool {
+    for m in node.modifiers {
+        if !m.args.is_empty() { return true }
+        match m.name {
+            "bold" | "italic" | "underline" | "padding" | "hidden" | "clipped" | "ignoresSafeArea" | "fixedSize" => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- tree
+
+priv fn Painter.enter(mut p: Painter, node: swift_ast.ViewNode) -> swift_ast.HierarchyNode {
+    let id = "n${p.next}"
+    p.next += 1
+    let mods: Vec<str> = []
+    for m in node.modifiers { mods.push(m.source.clone()) }
+    let shown = match node.name {
+        "Text" | "TextField" | "SecureField" | "Label" | "Button" | "Toggle" | "Image" | "Section" | "Unavailable" => node.detail.clone()
+        "Color" | "Gradient" => node.detail.clone()
+        _ => ""
+    }
+    swift_ast.HierarchyNode {
+        id: move id
+        name: node.name.clone()
+        detail: move shown
+        file: p.files.get_cloned(node.pos.file) ?? ""
+        line: node.pos.line
+        custom: node.custom
+        modifiers: move mods
+        children: []
+    }
+}
+
+priv fn Painter.children(mut p: Painter, node: swift_ast.ViewNode, axis: Axis, mut out: Layer, mut tree: swift_ast.HierarchyNode) {
+    for c in node.children {
+        let b = p.view(c, axis)
+        out.body.push(b.html)
+        if b.wide { out.wide = true }
+        if b.tall { out.tall = true }
+        if node.children.len() == 1 && out.paint.is_empty() { out.paint = b.paint.clone() }
+        tree.children.push(b.tree.clone())
+    }
+}
+
+// ---------------------------------------------------------------- views
+
+priv fn cross(v: str) -> str {
+    match v {
+        "leading" | "top" => "flex-start"
+        "trailing" | "bottom" => "flex-end"
+        "firstTextBaseline" => "baseline"
+        "lastTextBaseline" => "last baseline"
+        _ => "center"
+    }
+}
+
+priv fn vertical_of(v: str) -> str {
+    if v.starts_with("top") { return "flex-start" }
+    if v.starts_with("bottom") { return "flex-end" }
+    "center"
+}
+
+priv fn horizontal_of(v: str) -> str {
+    if v.ends_with("eading") { return "flex-start" }
+    if v.ends_with("railing") { return "flex-end" }
+    "center"
+}
+
+priv fn grid_place(v: str) -> str {
+    let y = vertical_of(v).replace("flex-", "")
+    let x = horizontal_of(v).replace("flex-", "")
+    "$y $x"
+}
+
+priv fn image_layer(mut p: Painter, node: swift_ast.ViewNode) -> Layer {
+    let l = Layer.new("div")
+    if named(node.args, "systemName") is .Some(v) {
+        let name = swift_eval.show(v)
+        let art = swift_assets.symbol(name)
+        if art.is_empty() {
+            p.notes.push(swift_eval.Note { pos: node.pos, level: "warning", message: "symbol '$name' is not in the symbol set" })
+            art = "<rect x='4' y='4' width='16' height='16' rx='4' fill='none' stroke='currentColor' stroke-width='1.6' stroke-dasharray='3 3'/>"
+        }
+        let big = has_mod(node, "resizable")
+        l.css = if big { "display:flex;" } else { "display:flex;flex:none;" }
+        let size = if big { "100%" } else { "1.22em" }
+        l.body = "<svg viewBox='0 0 24 24' width='$size' height='$size' aria-hidden='true'>$art</svg>"
+        l.solid = big
+        l.wide = big
+        l.tall = big
+        return l
+    }
+    let name = node.detail.clone()
+    let known = swift_assets.has_image(name)
+    if known {
+        if !p.images.contains(name) { p.images.push(name.clone()) }
+        l.attrs = " class=\"sw-img-$name\""
+    } else {
+        p.notes.push(swift_eval.Note { pos: node.pos, level: "warning", message: "image '$name' is not in the asset catalog" })
+    }
+    let fit = has_mod(node, "scaledToFit")
+    for m in node.modifiers {
+        if m.name == "aspectRatio" && case_arg(m.args, "contentMode", "") == "fit" { fit = true }
+    }
+    let size = if fit { "contain" } else { "cover" }
+    l.css = "background:${if known { "" } else { "var(--gray-5) " }}center/$size no-repeat;overflow:hidden;"
+    if !has_mod(node, "resizable") { l.css.push("width:200px;height:200px;") }
+    l.solid = true
+    l.wide = has_mod(node, "resizable")
+    l.tall = l.wide
+    l
+}
+
+priv fn shape_radius(v: swift_ast.Value) -> str {
+    match v {
+        .View(node) => match node.name {
+            "Circle" | "Ellipse" => "50%"
+            "Capsule" => "9999px"
+            "RoundedRectangle" => "${num(number_arg(node.args, "cornerRadius", 0.0))}px"
+            _ => "0"
+        }
+        .Case { name, args, .. } => match name {
+            "circle" => "50%"
+            "capsule" => "9999px"
+            "rect" => "${num(number_arg(args, "cornerRadius", 0.0))}px"
+            _ => "0"
+        }
+        _ => "0"
+    }
+}
+
+priv fn shape_layer(node: swift_ast.ViewNode) -> Layer {
+    let l = Layer.new("div")
+    let radius = shape_radius(.View(node.clone()))
+    let fill = ""
+    let stroke = ""
+    for m in node.modifiers {
+        let css = if m.args.is_empty() { "" } else { swift_eval.paint_css(m.args[0].value) }
+        if m.name == "fill" { fill = css.clone() }
+        if m.name == "stroke" || m.name == "strokeBorder" {
+            let w = num(number_arg(m.args, "lineWidth", 1.0))
+            stroke = if css.contains("gradient(") {
+                "padding:${w}px;background:$css;-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude;"
+            } else {
+                "border:${w}px solid $css;"
+            }
+        }
+        if (m.name == "foregroundStyle" || m.name == "foregroundColor") && fill.is_empty() { fill = css.clone() }
+    }
+    let round = node.name == "Circle"
+    l.css = "border-radius:$radius;"
+    if round { l.css.push("aspect-ratio:1;") }
+    if !stroke.is_empty() { l.css.push(stroke) }
+    if !fill.is_empty() && !stroke.contains("background:") {
+        l.css.push("background:$fill;")
+    } else if stroke.is_empty() {
+        l.css.push("background:currentColor;")
+    }
+    l.solid = true
+    l.wide = true
+    l.tall = true
+    l
+}
+
+priv fn text_layer(node: swift_ast.ViewNode) -> Layer {
+    let l = Layer.new("div")
+    l.attrs = " class=\"sw-t\""
+    l.body = escape_html(node.detail)
+    l
+}
+
+/// Concatenated `Text + Text` runs, each with its own inline style.
+priv fn Painter.runs(mut p: Painter, node: swift_ast.ViewNode, mut tree: swift_ast.HierarchyNode) -> str {
+    let out = ""
+    for c in node.children {
+        let t = p.enter(c)
+        let l = Layer.new("span")
+        for m in c.modifiers { let _ = text_style(mut l, m) }
+        let body = if c.children.is_empty() || p.depth >= MAX_NESTING { escape_html(c.detail) } else { p.runs(c, mut t) }
+        let css = escape_html("${l.font}${l.weight}${l.css}")
+        out.push("<span data-node-id=\"${t.id}\" data-view=\"Text\" style=\"$css\">$body</span>")
+        tree.children.push(move t)
+    }
+    out
+}
+
+priv fn button_layer(mut p: Painter, node: swift_ast.ViewNode, mut tree: swift_ast.HierarchyNode) -> Layer {
+    let l = Layer.new("button")
+    let style = p.button_style.clone()
+    let color = if case_arg(node.args, "role", "") == "destructive" { "#ff3b30" } else if style.is_empty() || style.contains("bordered") { "var(--tint)" } else { "inherit" }
+    if style.contains("borderedProminent") {
+        l.css = "color:#fff;background:var(--tint);padding:7px 14px;border-radius:9px;"
+    } else if style.contains("bordered") {
+        l.css = "color:$color;background:color-mix(in srgb,var(--tint) 14%,transparent);padding:7px 14px;border-radius:9px;"
+    } else {
+        l.css = "color:$color;"
+    }
+    l.attrs = " type=\"button\" class=\"sw-b\""
+    p.children(node, .Row, mut l, mut tree)
+    l
+}
+
+priv fn input_layer(mut p: Painter, node: swift_ast.ViewNode, id: str) -> Layer {
+    let area = node.name == "TextEditor" || case_arg(node.args, "axis", "") == "vertical"
+    let l = Layer.new(if area { "textarea" } else { "input" })
+    let hint = if node.name == "TextEditor" { "" } else { escape_html(node.detail) }
+    let value = escape_html(case_arg(node.args, "value", ""))
+    p.inputs.push((node.binds.clone(), id.clone()))
+    l.attrs = " class=\"sw-i\" data-bind=\"${escape_html(node.binds)}\" aria-label=\"$hint\" placeholder=\"$hint\""
+    if area {
+        l.body = value
+        l.attrs.push(" rows=\"3\"")
+        l.tall = node.name == "TextEditor"
+    } else {
+        l.void = true
+        l.attrs.push(" type=\"${if node.name == "SecureField" { "password" } else { "text" }}\" value=\"$value\"")
+    }
+    l.wide = true
+    l
+}
+
+priv fn grid_columns(args: Vec<swift_ast.Arg>) -> str {
+    if named(args, "columns") is .Some(v) {
+        if v is .Array(items) {
+            let gap = number_arg(args, "spacing", 8.0)
+            for item in items { if item is .Case { args: opts, .. } { gap = number_arg(opts, "spacing", gap) } }
+            let n = std.num.max(items.len(), 1)
+            return "grid-template-columns:repeat($n,minmax(0,1fr));gap:${num(number_arg(args, "spacing", 8.0))}px ${num(gap)}px;"
+        }
+    }
+    "grid-template-columns:minmax(0,1fr);"
+}
+
+/// The view's own element, before modifiers.
+priv fn Painter.core(mut p: Painter, node: swift_ast.ViewNode, axis: Axis, mut tree: swift_ast.HierarchyNode) -> Layer {
+    let l = Layer.new("div")
+    match node.name {
+        "Text" => {
+            l = text_layer(node)
+            if !node.children.is_empty() { l.body = p.runs(node, mut tree) }
+        }
+        "Image" => l = image_layer(mut p, node)
+        "Circle" | "Rectangle" | "Capsule" | "Ellipse" | "RoundedRectangle" => l = shape_layer(node)
+        "Color" | "Gradient" => {
+            l.css = "background:${case_paint(node.args)};"
+            l.solid = true
+            l.wide = true
+            l.tall = true
+        }
+        "Spacer" => {
+            let least = num(number_arg(node.args, "minLength", 8.0))
+            l.wide = axis == .Row
+            l.tall = axis == .Column
+            l.css = "min-width:${if axis == .Row { least } else { "0" }}px;min-height:${if axis == .Column { least } else { "0" }}px;"
+        }
+        "Divider" => {
+            l.css = if axis == .Row || axis == .ScrollRow { "width:.5px;background:var(--separator);" } else { "height:.5px;background:var(--separator);" }
+            l.wide = !(axis == .Row || axis == .ScrollRow)
+            l.tall = !l.wide
+            l.fixed = true
+        }
+        "VStack" | "LazyVStack" => {
+            p.children(node, .Column, mut l, mut tree)
+            l.css = "display:flex;flex-direction:column;align-items:${cross(case_arg(node.args, "alignment", "center"))};gap:${num(number_arg(node.args, "spacing", 8.0))}px;"
+            if node.name == "LazyVStack" { l.wide = true }
+        }
+        "HStack" | "LazyHStack" => {
+            p.children(node, .Row, mut l, mut tree)
+            l.css = "display:flex;align-items:${cross(case_arg(node.args, "alignment", "center"))};gap:${num(number_arg(node.args, "spacing", 8.0))}px;"
+        }
+        "ZStack" => {
+            p.children(node, .Stack, mut l, mut tree)
+            l.css = "display:grid;grid-template:minmax(0,1fr)/minmax(0,1fr);place-items:${grid_place(case_arg(node.args, "alignment", "center"))};isolation:isolate;"
+        }
+        "ScrollView" => {
+            let sideways = !node.args.is_empty() && swift_eval.show(node.args[0].value) == "horizontal"
+            p.children(node, if sideways { .ScrollRow } else { .ScrollColumn }, mut l, mut tree)
+            l.wide = true
+            l.tall = !sideways
+            l.attrs = " class=\"sw-s\" data-scroll=\"${tree.id}\""
+            l.css = if sideways { "display:flex;overflow:auto hidden;" } else { "display:flex;flex-direction:column;align-items:center;overflow:hidden auto;" }
+        }
+        "LazyVGrid" => {
+            p.children(node, .Grid, mut l, mut tree)
+            l.css = "display:grid;${grid_columns(node.args)}justify-items:center;align-items:center;"
+            l.wide = true
+            l.tall = false
+        }
+        "List" | "Form" => {
+            p.children(node, .Rows, mut l, mut tree)
+            l.wide = true
+            l.tall = true
+            l.attrs = " class=\"sw-s\" data-scroll=\"${tree.id}\""
+            l.css = "display:flex;flex-direction:column;overflow:hidden auto;"
+        }
+        "NavigationStack" | "NavigationView" => {
+            p.children(node, .Column, mut l, mut tree)
+            l.css = "display:flex;flex-direction:column;align-items:center;"
+            l.wide = true
+            l.tall = true
+        }
+        "Button" => l = button_layer(mut p, node, mut tree)
+        "TextField" | "SecureField" | "TextEditor" => l = input_layer(mut p, node, tree.id)
+        "Toggle" => {
+            let on = case_arg(node.args, "value", "false") == "true"
+            p.children(node, .Row, mut l, mut tree)
+            let words = if node.children.is_empty() { "<div class=\"sw-t\">${escape_html(node.detail)}</div>" } else { l.body.clone() }
+            l.body = "$words<button type=\"button\" role=\"switch\" aria-checked=\"$on\" aria-label=\"${escape_html(node.detail)}\" class=\"sw-w\"><span></span></button>"
+            l.css = "display:flex;align-items:center;justify-content:space-between;gap:12px;"
+            l.wide = true
+        }
+        "Label" => {
+            let icon = swift_assets.symbol(case_arg(node.args, "systemImage", ""))
+            l.css = "display:flex;align-items:center;gap:7px;"
+            l.body = "<svg viewBox='0 0 24 24' width='1.22em' height='1.22em' aria-hidden='true'>$icon</svg><div class=\"sw-t\">${escape_html(node.detail)}</div>"
+        }
+        "Unavailable" => {
+            l.css = "border:1px dashed #ff3b30;border-radius:8px;padding:10px 12px;color:#ff3b30;font-size:13px;"
+            l.body = escape_html(node.detail)
+        }
+        "EmptyView" => l.css = "display:none;"
+        _ => {
+            if is_transparent(node) {
+                l.css = "display:contents;"
+                if node.name == "Section" && !node.detail.is_empty() {
+                    l.body = "<div class=\"sw-h\">${escape_html(node.detail)}</div>"
+                }
+                p.children(node, axis, mut l, mut tree)
+            } else {
+                let single = node.children.len() == 1
+                p.children(node, if single { .Row } else { .Column }, mut l, mut tree)
+                l.css = if single { "display:flex;align-items:center;justify-content:center;" } else { "display:flex;flex-direction:column;align-items:center;gap:8px;" }
+            }
+        }
+    }
+    l
+}
+
+priv fn case_paint(args: Vec<swift_ast.Arg>) -> str {
+    if named(args, "fill") is .Some(v) { return swift_eval.paint_css(v) }
+    "transparent"
+}
+
+// ---------------------------------------------------------------- modifiers
+
+priv fn font_size(name: str) -> (u64, u64) {
+    match name {
+        "largeTitle" => (34, 400)
+        "title" => (28, 400)
+        "title2" => (22, 400)
+        "title3" => (20, 400)
+        "headline" => (17, 600)
+        "callout" => (16, 400)
+        "subheadline" => (15, 400)
+        "footnote" => (13, 400)
+        "caption" => (12, 400)
+        "caption2" => (11, 400)
+        _ => (17, 400)
+    }
+}
+
+priv fn weight_of(name: str) -> str {
+    match name {
+        "ultraLight" => "200"
+        "thin" => "250"
+        "light" => "300"
+        "medium" => "500"
+        "semibold" => "600"
+        "bold" => "700"
+        "heavy" => "800"
+        "black" => "900"
+        _ => "400"
+    }
+}
+
+/// Font families come from source text, so only plain name characters pass.
+priv fn family(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if std.text.is_ascii_alnum(c) || c == ' ' || c == '-' { out.push(name[i..i + 1]) }
+    }
+    out
+}
+
+priv fn font_css(v: swift_ast.Value) -> str {
+    let .Case { name, args, .. } = v else { return "" }
+    let base = font_size(name)
+    let size = base.0.to_f64()
+    let weight = "${base.1}"
+    let face = ""
+    let extra = ""
+    for i in 0..args.len() {
+        let a = args[i].value.clone()
+        match args[i].label {
+            "size" | "fixedSize" => size = swift_eval.to_num(a)
+            "weight" => weight = weight_of(swift_eval.show(a))
+            "bold" => weight = "700"
+            "italic" => extra = "font-style:italic;"
+            "design" => {
+                face = match swift_eval.show(a) {
+                    "rounded" => "ui-rounded,'SF Pro Rounded',system-ui"
+                    "serif" => "ui-serif,'New York',Georgia,serif"
+                    "monospaced" => "ui-monospace,'SF Mono',Menlo,monospace"
+                    _ => ""
+                }
+            }
+            "" => {
+                if name == "custom" && a is .Text(s) {
+                    face = "'${family(s)}',cursive"
+                } else {
+                    let preset = font_size(swift_eval.show(a))
+                    size = preset.0.to_f64()
+                    weight = "${preset.1}"
+                }
+            }
+            _ => {}
+        }
+    }
+    let line = if face.contains("cursive") { "1.25" } else { "1.28" }
+    let head = if face.is_empty() { "" } else { "font-family:$face;" }
+    "${head}font-size:${num(size)}px;font-weight:$weight;line-height:$line;$extra"
+}
+
+priv fn put(mut l: Layer, prop: str, value: str) {
+    let probe = ";$prop:"
+    let all = ";${l.css}"
+    if !all.contains(probe) { l.css.push("$prop:$value;") }
+}
+
+/// Text styles inherit in CSS, so the innermost one wins as it does in SwiftUI.
+priv fn text_style(mut l: Layer, m: swift_ast.Modifier) -> bool {
+    let first: swift_ast.Value = if m.args.is_empty() { .Nil } else { m.args[0].value.clone() }
+    match m.name {
+        "font" => if l.font.is_empty() { l.font = font_css(first) }
+        "fontWeight" => if l.weight.is_empty() { l.weight = "font-weight:${weight_of(swift_eval.show(first))};" }
+        "bold" => if l.weight.is_empty() && !(first is .Bool(on) && !on) { l.weight = "font-weight:700;" }
+        "italic" => put(mut l, "font-style", "italic")
+        "foregroundColor" | "foregroundStyle" => {
+            let css = swift_eval.paint_css(first)
+            if css.contains("gradient(") {
+                put(mut l, "background", css)
+                put(mut l, "-webkit-background-clip", "text")
+                put(mut l, "background-clip", "text")
+                put(mut l, "color", "transparent")
+            } else if !css.is_empty() {
+                put(mut l, "color", css)
+            }
+        }
+        "tint" => put(mut l, "--tint", swift_eval.paint_css(first))
+        "underline" => put(mut l, "text-decoration", "underline")
+        "strikethrough" => put(mut l, "text-decoration", "line-through")
+        "kerning" | "tracking" => put(mut l, "letter-spacing", "${num(swift_eval.to_num(first))}px")
+        "lineSpacing" => put(mut l, "line-height", "calc(1.28em + ${num(swift_eval.to_num(first))}px)")
+        "monospacedDigit" => put(mut l, "font-variant-numeric", "tabular-nums")
+        "textCase" => put(mut l, "text-transform", if first is .Nil { "none" } else { swift_eval.show(first) })
+        "multilineTextAlignment" => put(mut l, "text-align", match swift_eval.show(first) {
+            "center" => "center"
+            "trailing" => "right"
+            _ => "left"
+        })
+        "lineLimit" => {
+            if first is .Int(n) {
+                put(mut l, "--lines", "$n")
+                put(mut l, "--clip", "hidden")
+            }
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn rank_of(name: str) -> u64 {
+    match name {
+        "padding" => 1
+        "frame" | "aspectRatio" | "fixedSize" => 2
+        "background" => 3
+        "cornerRadius" | "clipShape" | "clipped" => 4
+        "border" | "overlay" => 5
+        "shadow" => 6
+        _ => 7
+    }
+}
+
+/// Starts a new element around the current one.
+priv fn wrap(mut layers: Vec<Layer>) {
+    let top = layers.len() - 1
+    let next = Layer.new("div")
+    next.css = "display:flex;align-items:center;justify-content:center;"
+    next.wide = layers[top].wide
+    next.tall = layers[top].tall
+    next.fixed = layers[top].fixed
+    next.paint = layers[top].paint.clone()
+    layers.push(move next)
+}
+
+priv fn add_padding(mut l: Layer, args: Vec<swift_ast.Arg>) {
+    let sides: Vec<str> = []
+    let size = 16.0
+    for a in args {
+        match a.value {
+            .Int(_) | .Double(_) => size = swift_eval.to_num(a.value)
+            .Array(items) => for item in items { sides.push(swift_eval.show(item)) }
+            .Case { name, .. } => sides.push(name.clone())
+            _ => {}
+        }
+    }
+    if sides.is_empty() { sides.push("all") }
+    for s in sides {
+        if s == "all" || s == "vertical" || s == "top" { l.pad[0] = l.pad[0] + size }
+        if s == "all" || s == "horizontal" || s == "trailing" { l.pad[1] = l.pad[1] + size }
+        if s == "all" || s == "vertical" || s == "bottom" { l.pad[2] = l.pad[2] + size }
+        if s == "all" || s == "horizontal" || s == "leading" { l.pad[3] = l.pad[3] + size }
+    }
+}
+
+priv fn is_infinite(args: Vec<swift_ast.Arg>, label: str) -> bool {
+    if named(args, label) is .Some(v) { return swift_eval.show(v) == "infinity" || swift_eval.to_num(v) > 5000.0 }
+    false
+}
+
+priv fn frame_side(mut l: Layer, args: Vec<swift_ast.Arg>, side: str, min: str, max: str) -> bool {
+    let grows = is_infinite(args, max)
+    if named(args, side) is .Some(v) {
+        if !(v is .Nil) {
+            l.css.push("$side:${num(swift_eval.to_num(v))}px;")
+            l.fixed = true
+            return false
+        }
+    }
+    if named(args, min) is .Some(v) { l.css.push("min-$side:${num(swift_eval.to_num(v))}px;") }
+    if named(args, max) is .Some(v) {
+        if !grows {
+            l.css.push("max-$side:${num(swift_eval.to_num(v))}px;")
+            return true
+        }
+    }
+    grows
+}
+
+priv fn add_frame(mut layers: Vec<Layer>, args: Vec<swift_ast.Arg>) {
+    let direct = layers[layers.len() - 1].solid && layers[layers.len() - 1].rank == 0
+    if !direct { wrap(mut layers) }
+    let i = layers.len() - 1
+    let was_wide = layers[i].wide
+    let was_tall = layers[i].tall
+    let wide = frame_side(mut layers[i], args, "width", "minWidth", "maxWidth")
+    let tall = frame_side(mut layers[i], args, "height", "minHeight", "maxHeight")
+    let sets_wide = named(args, "width").is_some() || named(args, "maxWidth").is_some()
+    let sets_tall = named(args, "height").is_some() || named(args, "maxHeight").is_some()
+    layers[i].wide = if sets_wide { wide } else { was_wide }
+    layers[i].tall = if sets_tall { tall } else { was_tall }
+    if !direct {
+        let at = case_arg(args, "alignment", "center")
+        let x = horizontal_of(at)
+        let y = vertical_of(at)
+        layers[i].css = layers[i].css.replace("align-items:center;justify-content:center;", "align-items:$y;justify-content:$x;")
+    }
+}
+
+/// The view or paint passed to `background` or `overlay`, wherever `alignment:` sits.
+priv fn layer_content(args: Vec<swift_ast.Arg>) -> swift_ast.Value {
+    for a in args { if a.label.is_empty() || a.label == "content" { return a.value.clone() } }
+    .Nil
+}
+
+/// A view drawn behind or in front of the layer, filling its box.
+priv fn Painter.attach(mut p: Painter, mut l: Layer, v: swift_ast.Value, args: Vec<swift_ast.Arg>, front: bool, mut tree: swift_ast.HierarchyNode) {
+    let .View(node) = v else { return }
+    let at = case_arg(args, "alignment", "center")
+    let b = p.view(node, .Row)
+    let z = if front { "" } else { "z-index:-1;" }
+    let box = "<div style=\"position:absolute;inset:0;display:flex;align-items:${vertical_of(at)};justify-content:${horizontal_of(at)};$z\">${b.html}</div>"
+    l.body.push(box)
+    put(mut l, "position", "relative")
+    put(mut l, "isolation", "isolate")
+    tree.children.push(b.tree.clone())
+}
+
+priv fn Painter.modify(mut p: Painter, mut layers: Vec<Layer>, m: swift_ast.Modifier, mut tree: swift_ast.HierarchyNode) {
+    let first: swift_ast.Value = if m.args.is_empty() { .Nil } else { m.args[0].value.clone() }
+    match m.name {
+        "fill" | "stroke" | "strokeBorder" | "resizable" | "scaledToFill" | "scaledToFit" | "accessibilityLabel" => return
+        "preferredColorScheme" => {
+            if !(first is .Nil) { p.scheme = swift_eval.show(first) }
+            return
+        }
+        _ => {}
+    }
+    if m.args.is_empty() {
+        match m.name {
+            "bold" | "italic" | "underline" | "strikethrough" | "monospacedDigit" | "padding" | "hidden" | "clipped" | "ignoresSafeArea" | "edgesIgnoringSafeArea" | "fixedSize" | "disabled" => {}
+            _ => return
+        }
+    }
+    let top = layers.len() - 1
+    if text_style(mut layers[top], m) { return }
+    let rank = rank_of(m.name)
+    if m.name == "frame" {
+        add_frame(mut layers, m.args)
+        let i = layers.len() - 1
+        layers[i].rank = 2
+        return
+    }
+    if m.name == "navigationTitle" {
+        wrap(mut layers)
+        let i = layers.len() - 1
+        layers[i].column = true
+        layers[i].css = "display:flex;flex-direction:column;align-items:center;"
+        layers[i].attrs = "<div class=\"sw-n\">${escape_html(swift_eval.show(first))}</div>"
+        layers[i].wide = true
+        layers[i].rank = 7
+        return
+    }
+    let clash = rank < layers[top].rank || (rank == 4 && layers[top].rank == 4) || (rank >= 5 && layers[top].rank == 4) || (rank == 7 && layers[top].moved)
+    let inside = (layers[top].solid || layers[top].void || layers[top].tag == "button") && (m.name == "padding" || m.name == "background" || m.name == "overlay")
+    if clash || (inside && layers[top].rank == 0) || (layers[top].painted && m.name == "background") { wrap(mut layers) }
+    let i = layers.len() - 1
+    if rank > layers[i].rank { layers[i].rank = rank }
+    match m.name {
+        "padding" => add_padding(mut layers[i], m.args)
+        "aspectRatio" => {
+            if first is .Int(_) || first is .Double(_) {
+                layers[i].css.push("aspect-ratio:${num(swift_eval.to_num(first))};")
+                layers[i].tall = false
+            }
+        }
+        "fixedSize" => layers[i].fixed = true
+        "background" => {
+            layers[i].painted = true
+            let content = layer_content(m.args)
+            let css = swift_eval.paint_css(content)
+            if !css.is_empty() {
+                layers[i].css.push("background:$css;")
+                layers[i].paint = css.clone()
+                if css == "var(--material)" { layers[i].css.push("-webkit-backdrop-filter:blur(24px) saturate(1.8);backdrop-filter:blur(24px) saturate(1.8);") }
+                if named(m.args, "in") is .Some(shape) { layers[i].css.push("border-radius:${shape_radius(shape)};") }
+            } else {
+                p.attach(mut layers[i], content, m.args, false, mut tree)
+            }
+        }
+        "overlay" => {
+            let content = layer_content(m.args)
+            if content is .Paint { css, .. } {
+                let safe = css.clone()
+                layers[i].body.push("<div style=\"position:absolute;inset:0;background:${escape_html(safe)}\"></div>")
+                put(mut layers[i], "position", "relative")
+            } else {
+                p.attach(mut layers[i], content, m.args, true, mut tree)
+            }
+        }
+        "cornerRadius" => layers[i].css.push("border-radius:${num(swift_eval.to_num(first))}px;overflow:hidden;")
+        "clipShape" => layers[i].css.push("border-radius:${shape_radius(first)};overflow:hidden;")
+        "clipped" => layers[i].css.push("overflow:hidden;")
+        "border" => layers[i].css.push("box-shadow:inset 0 0 0 ${num(number_arg(m.args, "width", 1.0))}px ${swift_eval.paint_css(first)};")
+        "shadow" => {
+            let color = if named(m.args, "color") is .Some(c) { swift_eval.paint_css(c) } else { "rgba(0,0,0,.33)" }
+            let radius = number_arg(m.args, "radius", 0.0)
+            let x = num(number_arg(m.args, "x", 0.0))
+            let y = num(number_arg(m.args, "y", 0.0))
+            if layers[i].painted || layers[i].solid {
+                layers[i].css.push("box-shadow:${x}px ${y}px ${num(radius * 2.0)}px $color;")
+            } else {
+                layers[i].css.push("filter:drop-shadow(${x}px ${y}px ${num(radius)}px $color);")
+            }
+        }
+        "opacity" => {
+            put(mut layers[i], "opacity", num(swift_eval.to_num(first)))
+            if swift_eval.to_num(first) == 0.0 { put(mut layers[i], "pointer-events", "none") }
+        }
+        "blur" => put(mut layers[i], "filter", "blur(${num(number_arg(m.args, "radius", 0.0))}px)")
+        "offset" => {
+            layers[i].moved = true
+            layers[i].css.push("transform:translate(${num(number_arg(m.args, "x", 0.0))}px,${num(number_arg(m.args, "y", 0.0))}px);")
+        }
+        "rotationEffect" => {
+            layers[i].moved = true
+            let turn = if first is .Case { args, .. } && !args.is_empty() { swift_eval.to_num(args[0].value) } else { 0.0 }
+            let unit = if swift_eval.show(first) == "radians" { "rad" } else { "deg" }
+            layers[i].css.push("transform:rotate(${num(turn)}$unit);")
+        }
+        "scaleEffect" => {
+            layers[i].moved = true
+            layers[i].css.push("transform:scale(${num(swift_eval.to_num(first))});")
+        }
+        "zIndex" => put(mut layers[i], "z-index", num(swift_eval.to_num(first)))
+        "hidden" => put(mut layers[i], "visibility", "hidden")
+        "disabled" => if first is .Bool(on) && on { layers[i].css.push("opacity:.4;pointer-events:none;") }
+        "ignoresSafeArea" | "edgesIgnoringSafeArea" => layers[i].css.push("margin:calc(-1*var(--safe-top,54px)) 0 calc(-1*var(--safe-bottom,34px));")
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------- output
+
+/// How an element claims space from its parent.
+priv fn place(l: Layer, axis: Axis) -> str {
+    match axis {
+        .Row => {
+            let main = if l.wide { "flex:1 1 0;" } else if l.fixed { "flex:none;" } else { "flex:0 1 auto;" }
+            if l.tall { "${main}align-self:stretch;" } else { main }
+        }
+        .Column => {
+            let main = if l.tall { "flex:1 1 0;min-height:0;" } else { "flex:none;" }
+            if l.wide { "${main}align-self:stretch;" } else { "${main}max-width:100%;" }
+        }
+        .Stack => {
+            let x = if l.wide { "justify-self:stretch;" } else { "" }
+            let y = if l.tall { "align-self:stretch;" } else { "" }
+            "grid-area:1/1;$x$y"
+        }
+        .ScrollColumn => if l.wide { "flex:none;align-self:stretch;" } else { "flex:none;max-width:100%;" }
+        .ScrollRow => "flex:none;"
+        .Rows => if l.wide { "flex:1 1 0;" } else { "flex:0 1 auto;" }
+        .Grid => if l.wide { "justify-self:stretch;" } else { "" }
+    }
+}
+
+priv fn Layer.style(l: Layer, axis: Axis) -> str {
+    if l.css == "display:contents;" { return l.css.clone() }
+    let out = place(l, axis)
+    out.push(l.css)
+    if l.pad[0] + l.pad[1] + l.pad[2] + l.pad[3] != 0.0 {
+        out.push("padding:${num(l.pad[0])}px ${num(l.pad[1])}px ${num(l.pad[2])}px ${num(l.pad[3])}px;")
+    }
+    out.push(l.font)
+    out.push(l.weight)
+    out
+}
+
+priv fn Painter.view(mut p: Painter, node: swift_ast.ViewNode, axis: Axis) -> Block {
+    if p.depth >= MAX_NESTING {
+        p.notes.push(swift_eval.Note { pos: node.pos, level: "error", message: "views are nested too deeply to show" })
+        return Block { html: "", wide: false, tall: false, paint: "", tree: p.enter(swift_ast.ViewNode.new("Unavailable", node.pos)) }
+    }
+    p.depth += 1
+    let tree = p.enter(node)
+    let outer_style = p.button_style.clone()
+    for m in node.modifiers { if m.name == "buttonStyle" { p.button_style = m.source.clone() } }
+    let layers: Vec<Layer> = [p.core(node, axis, mut tree)]
+    if !is_transparent(node) {
+        for m in node.modifiers { p.modify(mut layers, m, mut tree) }
+    }
+    let label = ""
+    for m in node.modifiers {
+        if m.name == "accessibilityLabel" && !m.args.is_empty() { label = escape_html(swift_eval.show(m.args[0].value)) }
+    }
+    let marks = " data-node-id=\"${tree.id}\" data-view=\"${escape_html(node.name)}\""
+    if !node.action.is_empty() { marks.push(" data-action=\"${escape_html(node.action)}\"") }
+    if node.name == "Button" && !node.binds.is_empty() { marks.push(" data-payload-from=\"@@${escape_html(node.binds)}@@\"") }
+    let html = ""
+    let last = layers.len() - 1
+    for i in 0..layers.len() {
+        let inner = move html
+        let host: Axis = if i == last { axis } else if layers[i + 1].column { .Column } else { .Row }
+        let l = layers[i].clone()
+        let title = ""
+        if l.column {
+            title = l.attrs.clone()
+            l.attrs = ""
+        }
+        let css = escape_html(l.style(host))
+        let name = if i == 0 && !label.is_empty() && !l.attrs.contains("aria-label") { " aria-label=\"$label\"" } else { "" }
+        html = "<${l.tag}${l.attrs}${if i == last { marks } else { "" }}$name style=\"$css\">$title$inner${l.body}"
+        if !l.void { html.push("</${l.tag}>") }
+    }
+    if axis == .Rows && !is_transparent(node) { html = "<div class=\"sw-r\">$html</div>" }
+    p.button_style = move outer_style
+    p.depth -= 1
+    let fills = layers[last].wide && layers[last].tall
+    Block { html: move html, wide: layers[last].wide, tall: layers[last].tall, paint: if fills { layers[last].paint.clone() } else { "" }, tree: move tree }
+}
+
+const STYLE: str = """
+    .sw-root{--label:#000;--label-2:#6c6c71;--label-3:#a9a9ae;--bg:#fff;--bg-2:#f2f2f7;--bg-3:#fff;--gray-3:#c7c7cc;--gray-4:#d1d1d6;--gray-5:#e5e5ea;--separator:rgba(60,60,67,.22);--tint:#007aff;--material:rgba(255,255,255,.78);position:relative;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;width:100%;height:100%;overflow:hidden;padding:var(--safe-top,54px) 0 var(--safe-bottom,34px);background:var(--bg);color:var(--label);font:400 17px/1.28 -apple-system,BlinkMacSystemFont,'SF Pro Text','Inter',system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+    .sw-root[data-theme=dark]{--label:#fff;--label-2:#98989f;--label-3:#5a5a5f;--bg:#000;--bg-2:#1c1c1e;--bg-3:#2c2c2e;--gray-3:#48484a;--gray-4:#3a3a3c;--gray-5:#2c2c2e;--separator:rgba(84,84,88,.6);--tint:#0a84ff;--material:rgba(30,30,32,.8);color-scheme:dark}
+    .sw-root *{box-sizing:border-box;min-width:0}
+    .sw-t{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:var(--lines,none);overflow:var(--clip,visible);overflow-wrap:break-word;white-space:pre-line}
+    .sw-b{appearance:none;display:flex;align-items:center;justify-content:center;margin:0;padding:0;border:0;background:none;font:inherit;text-align:inherit;cursor:pointer;transition:opacity .12s ease}
+    .sw-b:active{opacity:.55}
+    .sw-b:focus-visible,.sw-w:focus-visible{outline:2px solid var(--tint);outline-offset:2px;border-radius:6px}
+    .sw-s{scrollbar-width:none;overscroll-behavior:contain}
+    .sw-s::-webkit-scrollbar{display:none}
+    .sw-i{appearance:none;margin:0;padding:0;border:0;outline:0;background:none;color:inherit;font:inherit;resize:none}
+    .sw-i::placeholder{color:var(--label-3)}
+    .sw-r{display:flex;align-items:center;flex:none;min-height:44px;margin-left:16px;padding:10px 16px 10px 0;border-bottom:.5px solid var(--separator)}
+    .sw-h{flex:none;padding:18px 16px 6px;color:var(--label-2);font-size:13px;font-weight:600}
+    .sw-n{align-self:stretch;flex:none;padding:6px 16px 8px;font-size:34px;font-weight:700;line-height:1.2}
+    .sw-w{appearance:none;flex:none;width:51px;height:31px;padding:2px;border:0;border-radius:16px;background:var(--gray-5);cursor:pointer;transition:background .2s ease}
+    .sw-w span{display:block;width:27px;height:27px;border-radius:50%;background:#fff;box-shadow:0 2px 6px rgba(0,0,0,.2);transition:transform .2s ease}
+    .sw-w[aria-checked=true]{background:#34c759}
+    .sw-w[aria-checked=true] span{transform:translateX(20px)}
+    """
+
+// ---------------------------------------------------------------- JSON
+
+priv fn json_text(mut out: std.bytes.Bytes, s: str) { std.json.push_str(mut out, s) }
+
+priv fn json_list(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        json_text(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn json_field(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_byte(',')
+    json_text(mut out, name)
+    out.push_byte(':')
+    json_text(mut out, value)
+}
+
+priv fn json_tree(mut out: std.bytes.Bytes, n: swift_ast.HierarchyNode) {
+    out.push_str("{\"line\":${n.line},\"custom\":${n.custom}")
+    json_field(mut out, "id", n.id)
+    json_field(mut out, "name", n.name)
+    json_field(mut out, "detail", n.detail)
+    json_field(mut out, "file", n.file)
+    out.push_str(",\"modifiers\":")
+    json_list(mut out, n.modifiers)
+    out.push_str(",\"children\":[")
+    for i in 0..n.children.len() {
+        if i > 0 { out.push_byte(',') }
+        json_tree(mut out, n.children[i])
+    }
+    out.push_str("]}")
+}
+
+pub fn state_json(state: Map<str, str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let first = true
+    for key in state.keys() {
+        if !first { out.push_byte(',') }
+        first = false
+        json_text(mut out, key)
+        out.push_byte(':')
+        json_text(mut out, state.get_cloned(key) ?? "")
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+/// Emits one node per view call or control-flow statement, written as nested JSON.
+priv fn ast_block(mut out: std.bytes.Bytes, prog: swift_ast.Program, body: Vec<u64>, depth: u64) {
+    if depth >= MAX_NESTING {
+        out.push_str("[]")
+        return
+    }
+    out.push_byte('[')
+    let first = true
+    for s in body {
+        if !first { out.push_byte(',') }
+        first = false
+        let line = prog.stmts[s].pos.line
+        match prog.stmts[s].kind {
+            .Expr(value) => ast_expr(mut out, prog, value, depth)
+            .Return(value) => {
+                if value == swift_ast.NONE { out.push_str("{\"node\":\"return\",\"line\":$line}") } else { ast_expr(mut out, prog, value, depth) }
+            }
+            .If { yes, no, .. } => {
+                out.push_str("{\"node\":\"if\",\"line\":$line,\"then\":")
+                ast_block(mut out, prog, yes, depth + 1)
+                out.push_str(",\"else\":")
+                ast_block(mut out, prog, no, depth + 1)
+                out.push_byte('}')
+            }
+            .Switch { cases, .. } => {
+                out.push_str("{\"node\":\"switch\",\"line\":$line,\"cases\":[")
+                for i in 0..cases.len() {
+                    if i > 0 { out.push_byte(',') }
+                    ast_block(mut out, prog, cases[i].body, depth + 1)
+                }
+                out.push_str("]}")
+            }
+            .Let { name, .. } => {
+                out.push_str("{\"node\":\"let\",\"line\":$line")
+                json_field(mut out, "name", name)
+                out.push_byte('}')
+            }
+            .Assign { .. } => out.push_str("{\"node\":\"assign\",\"line\":$line}")
+            .Guard { .. } => out.push_str("{\"node\":\"guard\",\"line\":$line}")
+            .For { .. } => out.push_str("{\"node\":\"for\",\"line\":$line}")
+        }
+    }
+    out.push_byte(']')
+}
+
+priv fn source_of(prog: swift_ast.Program, e: u64) -> str {
+    let span = prog.exprs[e].span
+    let src: view str = prog.sources[prog.exprs[e].pos.file]
+    if span.from >= span.to || span.to > src.len() || !src.is_char_boundary(span.from) || !src.is_char_boundary(span.to) { return "" }
+    swift_parser.part(src, span.from, span.to)
+}
+
+/// Peels a modifier chain down to the view call it decorates.
+priv fn ast_expr(mut out: std.bytes.Bytes, prog: swift_ast.Program, e: u64, depth: u64) {
+    let mods: Vec<str> = []
+    let at = e
+    while true {
+        let next = at
+        if prog.exprs[at].kind is .Call { callee, .. } {
+            if prog.exprs[callee].kind is .Member { base, name, .. } {
+                mods.push(name.clone())
+                next = base
+            }
+        }
+        if next == at { break }
+        at = next
+    }
+    mods.reverse()
+    let line = prog.exprs[at].pos.line
+    let name = ""
+    let args: Vec<swift_ast.CallArg> = []
+    if prog.exprs[at].kind is .Call { callee, args: list } {
+        name = source_of(prog, callee)
+        for a in list { args.push(a.clone()) }
+    } else {
+        name = source_of(prog, at)
+    }
+    out.push_str("{\"node\":\"call\",\"line\":$line")
+    json_field(mut out, "name", name)
+    out.push_str(",\"arguments\":[")
+    let first = true
+    for a in args {
+        if prog.exprs[a.expr].kind is .Closure { .. } { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        let text = source_of(prog, a.expr)
+        json_text(mut out, if a.label.is_empty() { text } else { "${a.label}: $text" })
+    }
+    out.push_str("],\"modifiers\":")
+    json_list(mut out, mods)
+    out.push_str(",\"children\":")
+    let body: Vec<u64> = []
+    for a in args { if prog.exprs[a.expr].kind is .Closure { body: inner, .. } { for s in inner { body.push(s) } } }
+    ast_block(mut out, prog, body, depth + 1)
+    out.push_byte('}')
+}
+
+priv fn ast_json(prog: swift_ast.Program) -> str {
+    let out = std.bytes.Bytes.with_capacity(16384)
+    out.push_str("{\"files\":[")
+    for f in 0..prog.files.len() {
+        if f > 0 { out.push_byte(',') }
+        out.push_str("{\"index\":$f")
+        json_field(mut out, "name", prog.files[f])
+        out.push_str(",\"declarations\":[")
+        let first = true
+        for t in prog.types {
+            if t.pos.file != f { continue }
+            if !first { out.push_byte(',') }
+            first = false
+            ast_type(mut out, prog, t)
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+priv fn ast_type(mut out: std.bytes.Bytes, prog: swift_ast.Program, t: swift_ast.SwiftStruct) {
+    out.push_str("{\"line\":${t.pos.line}")
+    json_field(mut out, "kind", t.kind)
+    json_field(mut out, "name", t.name)
+    out.push_str(",\"conforms\":")
+    json_list(mut out, t.conforms)
+    let cases: Vec<str> = []
+    for c in t.cases { cases.push(c.name.clone()) }
+    if !cases.is_empty() {
+        out.push_str(",\"cases\":")
+        json_list(mut out, cases)
+    }
+    out.push_str(",\"properties\":[")
+    for i in 0..t.props.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"line\":${t.props[i].pos.line}")
+        json_field(mut out, "name", t.props[i].name)
+        json_field(mut out, "wrapper", t.props[i].wrapper)
+        json_field(mut out, "type", t.props[i].ty)
+        out.push_byte('}')
+    }
+    out.push_str("],\"functions\":[")
+    for i in 0..t.funcs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"line\":${t.funcs[i].pos.line}")
+        json_field(mut out, "name", t.funcs[i].name)
+        json_field(mut out, "returns", t.funcs[i].ret)
+        out.push_str(",\"body\":")
+        ast_block(mut out, prog, t.funcs[i].body, 3)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+}
+
+// ---------------------------------------------------------------- entry points
+
+/// Fills in missing state keys from the Swift defaults. Existing values stay.
+pub fn seed_state(files: Vec<swift_ast.SourceFile>, mut state: Map<str, str>) {
+    let prog = swift_parser.parse_project(files)
+    let m = swift_eval.Machine.new(state)
+    for t in prog.types { if t.kind == "class" { swift_eval.ensure_store(prog, mut m, t.name) } }
+    for key in m.state.keys() {
+        if !state.contains(key) { state.insert(key.clone(), m.state.get_cloned(key) ?? "") }
+    }
+}
+
+priv fn millis(t: std.time.Timer) -> f64 needs { std.sys.Clock } {
+    (t.elapsed_ns() / 1000).to_f64() / 1000.0
+}
+
+/// Parses, evaluates and renders a project. Swift mistakes come back as diagnostics.
+pub fn compile_project(files: Vec<swift_ast.SourceFile>, state: Map<str, str>, active_tab: str) -> swift_ast.CompileResult needs { std.sys.Clock } {
+    let clock = std.time.Timer.start()
+    let prog = swift_parser.parse_project(files)
+    let ast = ast_json(prog)
+    let compile_ms = millis(clock)
+    let render_clock = std.time.Timer.start()
+    let m = swift_eval.Machine.new(state)
+    if !active_tab.is_empty() && !m.state.contains("active_tab") { m.state.insert("active_tab", active_tab.clone()) }
+    let p = Painter { depth: 0, files: prog.files.clone(), next: 0, images: [], inputs: [], scheme: "light", button_style: "", notes: [] }
+    let body = ""
+    let backdrop = ""
+    let tree = std.bytes.Bytes.with_capacity(16384)
+    if swift_eval.root_view(prog, mut m) is .Some(root) {
+        let b = p.view(root, .Column)
+        body = b.html.clone()
+        if !b.paint.is_empty() { backdrop = " style=\"background:${escape_html(b.paint)}\"" }
+        json_tree(mut tree, b.tree)
+    } else {
+        prog.report(swift_ast.Pos { file: 0, line: 1, col: 1 }, "error", "no App or View with a body to show")
+        body = "<div style=\"margin:auto;padding:24px;color:var(--label-2);text-align:center\">Nothing to show yet. Add a View with a body.</div>"
+    }
+    for n in m.notes { prog.report(n.pos, n.level, n.message) }
+    for n in p.notes { prog.report(n.pos, n.level, n.message) }
+    for i in p.inputs { body = body.replace("@@${escape_html(i.0)}@@", i.1) }
+    let css = STYLE.clone()
+    for name in p.images { css.push(".sw-img-$name{background-image:url(\"${swift_assets.data_uri(swift_assets.image(name))}\")!important}") }
+    let theme = if p.scheme == "dark" { "dark" } else { "light" }
+    let html = "<style>$css</style><div class=\"sw-root\" data-theme=\"$theme\"$backdrop>$body</div>"
+    let hierarchy = tree.to_str() ?? "null"
+    swift_ast.CompileResult {
+        html: move html
+        hierarchy_json: if hierarchy.is_empty() { "null" } else { hierarchy }
+        ast_json: move ast
+        diagnostics: prog.diagnostics.clone()
+        compile_ms: compile_ms
+        render_ms: millis(render_clock)
+        state_json: state_json(m.state)
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+priv fn sample(name: str) -> swift_ast.SourceFile needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    swift_ast.SourceFile { name: name.clone(), content: std.sys.Fs.read_text("samples/pixgram/$name")? }
+}
+
+priv fn pixgram() -> Vec<swift_ast.SourceFile> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let files: Vec<swift_ast.SourceFile> = []
+    for name in ["PixgramApp.swift", "ContentView.swift", "HomeView.swift", "ActivityView.swift", "ExploreView.swift", "ProfileView.swift"] { files.push(sample(name)?) }
+    files
+}
+
+test "pixgram compiles cleanly and reacts to actions" {
+    provide { std.sys.Host } {
+        let files = pixgram()?
+        let state: Map<str, str> = Map.new()
+        seed_state(files, mut state)
+        assert state.get("active_tab")? == "home"
+        let home = compile_project(files, state, "")
+        assert std.text.join(home.diagnostics, "; ") == ""
+        assert home.html.contains("data-action=\"like:1\"")
+        assert home.html.contains("18,421 others")
+        assert std.json.decode<std.json.Value>(home.hierarchy_json)? is .Object { .. }
+        assert std.json.decode<std.json.Value>(home.ast_json)? is .Object { .. }
+        assert std.json.decode<std.json.Value>(home.state_json)? is .Object { .. }
+
+        assert swift_eval.dispatch_action("like:1", "", mut state)[0] == "Liked post 1"
+        assert state.get("liked_posts")? == "1"
+        assert compile_project(files, state, "").html.contains("18,422 others")
+        let _ = swift_eval.dispatch_action("like:1", "", mut state)
+        assert compile_project(files, state, "").html.contains("18,421 others")
+
+        let _ = swift_eval.dispatch_action("tab:activity", "", mut state)
+        assert state.get("active_tab")? == "activity"
+        let activity = compile_project(files, state, "")
+        assert activity.diagnostics.is_empty()
+        assert activity.html.contains("data-action=\"follow:nora.wild\"")
+        assert !activity.html.contains("data-action=\"like:1\"")
+    }
+}
+
+test "every pixgram action goes through the live view" {
+    provide { std.sys.Host } {
+        let files = pixgram()?
+        let state: Map<str, str> = Map.new()
+        for action in ["bookmark:3", "follow:kai.ocean", "tab:profile", "tab:explore", "tab:create", "toggle_dark", "story:maya.lens", "story:"] {
+            let _ = swift_eval.dispatch_action(action, "", mut state)
+            assert std.text.join(compile_project(files, state, "").diagnostics, "; ") == ""
+        }
+        assert compile_project(files, state, "").html.contains("data-theme=\"dark\"")
+        assert swift_eval.dispatch_action("create_post", "  ", mut state)[0] == "Write a caption before sharing"
+        let _ = swift_eval.dispatch_action("create_post", "Fog, then <sun>; 100%", mut state)
+        assert compile_project(files, state, "").html.contains("Fog, then &lt;sun&gt;; 100%")
+        let _ = swift_eval.dispatch_action("tab:create;bind:CreateView.caption", "Typed, then shared", mut state)
+        assert compile_project(files, state, "").html.contains("data-action=\"create_post\"")
+    }
+}
+
+priv fn compile_one(source: str, state: Map<str, str>) -> swift_ast.CompileResult needs { std.sys.Clock } {
+    compile_project([swift_ast.SourceFile { name: "A.swift", content: source.clone() }], state, "")
+}
+
+test "broken Swift is reported by position and leaves other views running" {
+    provide { std.sys.Clock.Fixed } {
+        let r = compile_one("struct ContentView: View {\n    var body: some View {\n        VStack { Text(\"ok\"); Bad() }\n    }\n}\nstruct Bad: View {\n    var body: some View {\n        Text(\"x\"\n    }\n}\n", Map.new())
+        assert r.diagnostics.len() == 1
+        assert r.diagnostics[0] == "A.swift:9:5: error: expected ')' to close the argument list, found '}'"
+        assert r.html.contains(">ok<")
+        assert r.html.contains("Bad has a syntax error")
+    }
+}
+
+test "runaway nesting still yields readable JSON" {
+    provide { std.sys.Clock.Fixed } {
+        let deep = "VStack { Text(\"x\") }"
+        for _ in 0u64..70 { deep = "VStack { $deep }" }
+        for body in ["VStack { HStack { VStack { ContentView() } } }", deep] {
+            let r = compile_one("struct ContentView: View { var body: some View { $body } }", Map.new())
+            assert !r.diagnostics.is_empty()
+            assert std.json.decode<std.json.Value>(r.hierarchy_json)? is .Object { .. }
+            assert std.json.decode<std.json.Value>(r.ast_json)? is .Object { .. }
+        }
+    }
+}
+
+test "hostile input never traps" {
+    provide { std.sys.Clock.Fixed } {
+        for body in ["", "}", "{{{{", "\"", "\"\\(", "Text(\"\\(1/0)\")", "Text(\"\\(9223372036854775807 + 1)\")", "ContentView()", "Text(\"é\\u{1F600}\\u{D800}\")", "[1][5]", "ForEach(0..<9999999999, id: \\.self) { Text(\"\\($0)\") }", "Text(\"a\").frame(width: -9e99)", "Text(\"a\").nope(3)", "let x = 1", "Image(systemName: 3)", "99999999999999999999", "/*", "$", "#", "\\", "é"] {
+            let r = compile_one("struct ContentView: View { var body: some View { $body } }", Map.new())
+            assert !r.html.is_empty()
+        }
+    }
+}
+
+test "local @State round-trips through generated actions" {
+    provide { std.sys.Clock.Fixed } {
+        let source = "struct ContentView: View { @State private var n = 1; @State private var on = true\n var body: some View { VStack { Text(\"n is \\(n)\"); Button(\"Add\") { n += 2; on.toggle() } } } }"
+        let state: Map<str, str> = Map.new()
+        let first = compile_one(source, state)
+        assert first.diagnostics.is_empty()
+        assert first.html.contains("set:ContentView.n=3;set:ContentView.on=false")
+        let _ = swift_eval.dispatch_action("set:ContentView.n=3;set:ContentView.on=false", "", mut state)
+        let second = compile_one(source, state)
+        assert second.html.contains("n is 3")
+        assert second.html.contains("set:ContentView.n=5;set:ContentView.on=true")
+    }
+}

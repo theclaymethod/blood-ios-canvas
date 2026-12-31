@@ -1,0 +1,1137 @@
+/// Lexer and recursive-descent parser for the SwiftUI subset of Swift.
+namespace swift_parser
+
+const MAX_DEPTH: u64 = 120
+
+@derive(Copy, Eq)
+pub enum Tok {
+    Ident
+    Int
+    Double
+    Text
+    Op
+    Dollar
+    At
+    Hash
+    End
+}
+
+pub struct Token {
+    pub kind: Tok
+    pub text: str
+    pub from: u64
+    pub to: u64
+    pub line: u64
+    pub col: u64
+    /// First token on its line.
+    pub fresh: bool
+    /// Preceded by whitespace.
+    pub spaced: bool
+}
+
+pub struct SyntaxError {
+    pub message: str
+    pub pos: swift_ast.Pos
+}
+
+priv struct Lexer {
+    src: str
+    at: u64
+    line: u64
+    col: u64
+    file: u64
+}
+
+priv fn Lexer.peek(l: Lexer, ahead: u64) -> u8 {
+    if l.at + ahead < l.src.len() { l.src.byte(l.at + ahead) } else { 0 }
+}
+
+priv fn Lexer.step(mut l: Lexer) {
+    if l.at >= l.src.len() { return }
+    let c = l.src.byte(l.at)
+    l.at += 1
+    if c == '\n' {
+        l.line += 1
+        l.col = 1
+    } else if c < 128 || c >= 192 {
+        l.col += 1
+    }
+}
+
+priv fn Lexer.pos(l: Lexer) -> swift_ast.Pos {
+    swift_ast.Pos { file: l.file, line: l.line, col: l.col }
+}
+
+/// An owned copy of `s[from..to]`.
+pub fn part(s: str, from: u64, to: u64) -> str {
+    let out = ""
+    out.push(s[from..to])
+    out
+}
+
+priv fn is_word(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '_' || c >= 128
+}
+
+/// Skips blanks and comments. Answers whether a newline was crossed.
+priv fn Lexer.skip_blank(mut l: Lexer) -> bool fails { SyntaxError } {
+    let fresh = l.at == 0
+    while l.at < l.src.len() {
+        let c = l.peek(0)
+        if c == '\n' {
+            fresh = true
+            l.step()
+        } else if c == ' ' || c == '\t' || c == '\r' {
+            l.step()
+        } else if c == '/' && l.peek(1) == '/' {
+            while l.at < l.src.len() && l.peek(0) != '\n' { l.step() }
+        } else if c == '/' && l.peek(1) == '*' {
+            let open = l.pos()
+            let depth: u64 = 0
+            while true {
+                if l.at >= l.src.len() { fail SyntaxError { message: "unterminated comment", pos: open } }
+                if l.peek(0) == '/' && l.peek(1) == '*' {
+                    depth += 1
+                    l.step()
+                } else if l.peek(0) == '*' && l.peek(1) == '/' {
+                    depth -= 1
+                    l.step()
+                }
+                l.step()
+                if depth == 0 { break }
+            }
+        } else {
+            break
+        }
+    }
+    fresh
+}
+
+/// Consumes a string literal and leaves the cursor after its closing quote.
+priv fn Lexer.skip_string(mut l: Lexer) fails { SyntaxError } {
+    let open = l.pos()
+    let block = l.peek(1) == '"' && l.peek(2) == '"'
+    let quotes: u64 = if block { 3 } else { 1 }
+    for _ in 0..quotes { l.step() }
+    while true {
+        let c = l.peek(0)
+        if l.at >= l.src.len() || (!block && c == '\n') {
+            fail SyntaxError { message: "unterminated string literal", pos: open }
+        }
+        if c == '\\' && l.peek(1) == '(' {
+            l.step()
+            l.step()
+            let depth: u64 = 1
+            while depth > 0 {
+                let d = l.peek(0)
+                if l.at >= l.src.len() || (!block && d == '\n') {
+                    fail SyntaxError { message: "unterminated string interpolation", pos: open }
+                }
+                if d == '"' {
+                    l.skip_string()?
+                } else {
+                    if d == '(' { depth += 1 }
+                    if d == ')' { depth -= 1 }
+                    l.step()
+                }
+            }
+        } else if c == '\\' {
+            l.step()
+            l.step()
+        } else if c == '"' && (!block || (l.peek(1) == '"' && l.peek(2) == '"')) {
+            for _ in 0..quotes { l.step() }
+            return
+        } else {
+            l.step()
+        }
+    }
+}
+
+const OPS3: [str; 3] = ["...", "..<", "==="]
+const OPS2: [str; 13] = ["==", "!=", "<=", ">=", "&&", "||", "->", "+=", "-=", "*=", "/=", "??", "?."]
+const OPS1: str = "(){}[]<>,:;.=+-*/%!?&|\\"
+
+priv fn Lexer.skip_operator(mut l: Lexer) fails { SyntaxError } {
+    for op in OPS3 {
+        if l.src.matches_at(l.at, op) {
+            for _ in 0u64..3 { l.step() }
+            return
+        }
+    }
+    for op in OPS2 {
+        if l.src.matches_at(l.at, op) {
+            l.step()
+            l.step()
+            return
+        }
+    }
+    let c = l.peek(0)
+    for i in 0..OPS1.len() {
+        if OPS1.byte(i) == c {
+            l.step()
+            return
+        }
+    }
+    let shown = if c >= 33 && c < 127 { std.text.from_scalar(c.to_u32()) } else { "" }
+    fail SyntaxError { message: "unexpected character '$shown'", pos: l.pos() }
+}
+
+pub fn tokenize(src: str, file: u64, line: u64, col: u64) -> Vec<Token> fails { SyntaxError } {
+    let l = Lexer { src: src.clone(), at: 0, line: line, col: col, file: file }
+    let out: Vec<Token> = []
+    while true {
+        let before = l.at
+        let fresh = l.skip_blank()?
+        let spaced = l.at != before || before == 0
+        let from = l.at
+        let at_line = l.line
+        let at_col = l.col
+        let kind: Tok = .Op
+        if from >= l.src.len() {
+            out.push(Token { kind: .End, text: "", from: from, to: from, line: at_line, col: at_col, fresh: true, spaced: true })
+            break
+        }
+        let c = l.peek(0)
+        if std.text.is_ascii_digit(c) {
+            kind = .Int
+            while is_word(l.peek(0)) || (l.peek(0) == '.' && std.text.is_ascii_digit(l.peek(1)) && kind == .Int) {
+                if l.peek(0) == '.' { kind = .Double }
+                l.step()
+            }
+        } else if c == '"' {
+            kind = .Text
+            l.skip_string()?
+        } else if is_word(c) || c == '`' {
+            kind = .Ident
+            l.step()
+            while is_word(l.peek(0)) || l.peek(0) == '`' { l.step() }
+        } else if (c == '$' || c == '@' || c == '#') && is_word(l.peek(1)) {
+            kind = if c == '$' { .Dollar } else if c == '@' { .At } else { .Hash }
+            l.step()
+            while is_word(l.peek(0)) { l.step() }
+        } else {
+            l.skip_operator()?
+        }
+        let start = if kind == .Dollar || kind == .At || kind == .Hash { from + 1 } else { from }
+        let text = part(l.src, start, l.at)
+        if kind == .Ident && text.contains("`") { text = text.replace("`", "") }
+        out.push(Token { kind: kind, text: move text, from: from, to: l.at, line: at_line, col: at_col, fresh: fresh, spaced: spaced })
+    }
+    out
+}
+
+/// Reads tokens of one file and appends nodes to the shared program.
+priv struct Parser {
+    toks: Vec<Token>
+    at: u64
+    file: u64
+    depth: u64
+    /// Set while reading an `if`, `switch` or `for` header, where `{` opens the body.
+    header: bool
+    /// Byte offset of this source inside its file, for interpolated expressions.
+    base: u64
+}
+
+priv fn Parser.is(p: Parser, text: str) -> bool {
+    let t = p.toks[p.at]
+    (t.kind == .Op || t.kind == .Ident) && t.text == text
+}
+
+priv fn Parser.next_is(p: Parser, ahead: u64, text: str) -> bool {
+    if p.at + ahead >= p.toks.len() { return false }
+    let t = p.toks[p.at + ahead]
+    (t.kind == .Op || t.kind == .Ident) && t.text == text
+}
+
+priv fn Parser.kind(p: Parser) -> Tok { p.toks[p.at].kind }
+
+priv fn Parser.bump(mut p: Parser) {
+    if p.at + 1 < p.toks.len() { p.at += 1 }
+}
+
+priv fn Parser.pos(p: Parser) -> swift_ast.Pos {
+    let t = p.toks[p.at]
+    swift_ast.Pos { file: p.file, line: t.line, col: t.col }
+}
+
+priv fn Parser.eat(mut p: Parser, text: str) -> bool {
+    let hit = p.is(text)
+    if hit { p.bump() }
+    hit
+}
+
+priv fn Parser.found(p: Parser) -> str {
+    let t = p.toks[p.at]
+    if t.kind == .End { return "end of file" }
+    if t.kind == .Text { return "string literal" }
+    let text = t.text.clone()
+    "'$text'"
+}
+
+priv fn Parser.expect(mut p: Parser, text: str, after: str) fails { SyntaxError } {
+    if p.eat(text) { return }
+    let found = p.found()
+    fail SyntaxError { message: "expected '$text' $after, found $found", pos: p.pos() }
+}
+
+priv fn Parser.name(mut p: Parser, what: str) -> str fails { SyntaxError } {
+    if p.kind() != .Ident {
+        let found = p.found()
+        fail SyntaxError { message: "expected $what, found $found", pos: p.pos() }
+    }
+    let text = p.toks[p.at].text.clone()
+    p.bump()
+    text
+}
+
+priv fn Parser.last_end(p: Parser) -> u64 {
+    if p.at == 0 { p.base } else { p.base + p.toks[p.at - 1].to }
+}
+
+priv fn add(mut out: swift_ast.Program, move kind: swift_ast.ExprKind, pos: swift_ast.Pos, from: u64, to: u64) -> u64 {
+    out.exprs.push(swift_ast.Expr { kind: move kind, pos: pos, span: swift_ast.Span { from: from, to: to } })
+    out.exprs.len() - 1
+}
+
+priv fn add_stmt(mut out: swift_ast.Program, move kind: swift_ast.StmtKind, pos: swift_ast.Pos) -> u64 {
+    out.stmts.push(swift_ast.Stmt { kind: move kind, pos: pos })
+    out.stmts.len() - 1
+}
+
+priv fn Parser.parse_type(mut p: Parser) -> str fails { SyntaxError } {
+    let out = ""
+    if p.eat("(") {
+        out.push("(")
+        while !p.is(")") {
+            if p.kind() == .Ident && p.next_is(1, ":") {
+                p.bump()
+                p.bump()
+            }
+            out.push(p.parse_type()?)
+            if !p.eat(",") { break }
+            out.push(", ")
+        }
+        p.expect(")", "to close the type")?
+        out.push(")")
+    } else if p.eat("[") {
+        out.push("[")
+        out.push(p.parse_type()?)
+        if p.eat(":") {
+            out.push(": ")
+            out.push(p.parse_type()?)
+        }
+        p.expect("]", "to close the array type")?
+        out.push("]")
+    } else {
+        while p.kind() == .At { p.bump() }
+        if p.eat("some") { out.push("some ") }
+        if p.eat("any") { out.push("any ") }
+        out.push(p.name("a type")?)
+        while p.is(".") {
+            p.bump()
+            out.push(".")
+            out.push(p.name("a type name after '.'")?)
+        }
+        if p.eat("<") {
+            out.push("<")
+            while !p.is(">") {
+                out.push(p.parse_type()?)
+                if !p.eat(",") { break }
+                out.push(", ")
+            }
+            p.expect(">", "to close the generic arguments")?
+            out.push(">")
+        }
+    }
+    while p.is("?") || p.is("!") {
+        p.bump()
+        out.push("?")
+    }
+    if p.eat("->") {
+        out.push(" -> ")
+        out.push(p.parse_type()?)
+    }
+    out
+}
+
+priv fn unescape(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == '\\' && i + 1 < raw.len() {
+            let e = raw.byte(i + 1)
+            i += 2
+            if e == 'n' {
+                out.push_byte('\n')
+            } else if e == 't' {
+                out.push_byte('\t')
+            } else if e == 'r' {
+                out.push_byte('\r')
+            } else if e == 'u' && i < raw.len() && raw.byte(i) == '{' {
+                let close = raw.find_from("}", i) ?? raw.len()
+                if close < raw.len() {
+                    let code = std.num.parse_i64_radix(raw[i + 1..close], 16) ?? 0xfffd
+                    let ok = code > 0 && code < 0x110000 && !(code >= 0xd800 && code < 0xe000)
+                    out.push_str(std.text.from_scalar(if ok { code.to_u32() } else { 0xfffd }))
+                    i = close + 1
+                }
+            } else {
+                out.push_byte(e)
+            }
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Drops the indentation of the closing delimiter from a `"""` literal.
+priv fn dedent(body: str) -> str {
+    let lines = body.split("\n")
+    if lines.len() < 2 { return part(body, 0, body.len()) }
+    let indent = lines[lines.len() - 1].len()
+    let kept: Vec<str> = []
+    for i in 1..lines.len() - 1 {
+        let line = lines[i].clone()
+        let cut: u64 = 0
+        while cut < indent && cut < line.len() && (line.byte(cut) == ' ' || line.byte(cut) == '\t') { cut += 1 }
+        kept.push(part(line, cut, line.len()))
+    }
+    std.text.join(kept, "\n")
+}
+
+priv fn Parser.parse_string(mut p: Parser, mut out: swift_ast.Program) -> u64 fails { SyntaxError } {
+    let pos = p.pos()
+    let raw = p.toks[p.at].text.clone()
+    let from = p.base + p.toks[p.at].from
+    let block = raw.starts_with("\"\"\"")
+    let quotes: u64 = if block { 3 } else { 1 }
+    if raw.len() < quotes * 2 { fail SyntaxError { message: "malformed string literal", pos: pos } }
+    let body = if block { dedent(part(raw, quotes, raw.len() - quotes)) } else { part(raw, quotes, raw.len() - quotes) }
+    p.bump()
+    let parts: Vec<swift_ast.StrPart> = []
+    let i: u64 = 0
+    let lit: u64 = 0
+    while i < body.len() {
+        if body.byte(i) != '\\' || i + 1 >= body.len() {
+            i += 1
+            continue
+        }
+        if body.byte(i + 1) != '(' {
+            i += 2
+            continue
+        }
+        if i > lit { parts.push(.Lit(unescape(body[lit..i]))) }
+        let l = Lexer { src: body.clone(), at: i + 2, line: pos.line, col: 1, file: p.file }
+        let depth: u64 = 1
+        while depth > 0 && l.at < body.len() {
+            let c = l.peek(0)
+            if c == '"' {
+                l.skip_string()?
+            } else {
+                if c == '(' { depth += 1 }
+                if c == ')' { depth -= 1 }
+                l.step()
+            }
+        }
+        let inner = part(body, i + 2, l.at - 1)
+        let col = pos.col + quotes + i + 2
+        let sub = Parser {
+            toks: tokenize(inner, p.file, pos.line, col)?
+            at: 0
+            file: p.file
+            depth: p.depth + 1
+            header: false
+            base: from + quotes + i + 2
+        }
+        parts.push(.Hole(sub.parse_expr(mut out)?))
+        if sub.kind() != .End {
+            let found = sub.found()
+            fail SyntaxError { message: "unexpected $found in string interpolation", pos: sub.pos() }
+        }
+        i = l.at
+        lit = i
+    }
+    if lit < body.len() || parts.is_empty() { parts.push(.Lit(unescape(body[lit..]))) }
+    add(mut out, .Text(move parts), pos, from, p.last_end())
+}
+
+priv fn Parser.enter(mut p: Parser) fails { SyntaxError } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail SyntaxError { message: "expression is nested too deeply", pos: p.pos() } }
+}
+
+pub fn Parser.parse_expr(mut p: Parser, mut out: swift_ast.Program) -> u64 fails { SyntaxError } {
+    p.enter()?
+    let pos = p.pos()
+    let cond = p.parse_binary(mut out, 0)?
+    let result = cond
+    if p.is("?") && p.toks[p.at].spaced {
+        p.bump()
+        let yes = p.parse_expr(mut out)?
+        p.expect(":", "in the conditional expression")?
+        let no = p.parse_expr(mut out)?
+        let from = out.exprs[cond].span.from
+        result = add(mut out, .Ternary { cond: cond, yes: yes, no: no }, pos, from, p.last_end())
+    }
+    p.depth -= 1
+    result
+}
+
+priv fn precedence(op: str) -> u64 {
+    match op {
+        "||" => 1
+        "&&" => 2
+        "==" | "!=" | "<" | ">" | "<=" | ">=" | "===" => 3
+        "??" => 4
+        "..." | "..<" => 5
+        "+" | "-" => 6
+        "*" | "/" | "%" => 7
+        _ => 0
+    }
+}
+
+priv fn Parser.parse_binary(mut p: Parser, mut out: swift_ast.Program, floor: u64) -> u64 fails { SyntaxError } {
+    let lhs = p.parse_unary(mut out)?
+    while p.kind() == .Op {
+        let op = p.toks[p.at].text.clone()
+        let rank = precedence(op)
+        if rank == 0 || rank <= floor { break }
+        let pos = p.pos()
+        p.bump()
+        let rhs = p.parse_binary(mut out, if op == "??" { rank - 1 } else { rank })?
+        let from = out.exprs[lhs].span.from
+        lhs = add(mut out, .Binary { op: move op, lhs: lhs, rhs: rhs }, pos, from, p.last_end())
+    }
+    lhs
+}
+
+priv fn Parser.parse_unary(mut p: Parser, mut out: swift_ast.Program) -> u64 fails { SyntaxError } {
+    if p.is("!") || p.is("-") || p.is("&") {
+        p.enter()?
+        let pos = p.pos()
+        let from = p.base + p.toks[p.at].from
+        let op = p.toks[p.at].text.clone()
+        p.bump()
+        let rhs = p.parse_unary(mut out)?
+        p.depth -= 1
+        return add(mut out, .Unary { op: move op, rhs: rhs }, pos, from, p.last_end())
+    }
+    let first = p.parse_primary(mut out)?
+    p.parse_postfix(mut out, first)?
+}
+
+priv fn Parser.parse_postfix(mut p: Parser, mut out: swift_ast.Program, first: u64) -> u64 fails { SyntaxError } {
+    let e = first
+    while true {
+        let from = out.exprs[e].span.from
+        if p.is(".") || p.is("?.") {
+            let pos = p.pos()
+            let dot = p.base + p.toks[p.at].from
+            p.bump()
+            let name = if p.kind() == .Int {
+                let digits = p.toks[p.at].text.clone()
+                p.bump()
+                digits
+            } else {
+                p.name("a member name after '.'")?
+            }
+            e = add(mut out, .Member { base: e, name: move name, dot: dot }, pos, from, p.last_end())
+        } else if p.is("!") && !p.toks[p.at].spaced {
+            let pos = p.pos()
+            p.bump()
+            e = add(mut out, .Unwrap(e), pos, from, p.last_end())
+        } else if p.is("(") && !p.toks[p.at].fresh {
+            let pos = out.exprs[e].pos
+            p.bump()
+            let args = p.parse_args(mut out)?
+            p.parse_trailing(mut out, mut args)?
+            e = add(mut out, .Call { callee: e, args: move args }, pos, from, p.last_end())
+        } else if p.is("[") && !p.toks[p.at].spaced {
+            let pos = p.pos()
+            p.bump()
+            let was = p.header
+            p.header = false
+            let at = p.parse_expr(mut out)?
+            p.header = was
+            p.expect("]", "to close the subscript")?
+            e = add(mut out, .Index { base: e, at: at }, pos, from, p.last_end())
+        } else if p.is("{") && !p.header && !p.toks[p.at].fresh && takes_closure(out, e) {
+            let pos = out.exprs[e].pos
+            let args: Vec<swift_ast.CallArg> = []
+            p.parse_trailing(mut out, mut args)?
+            e = add(mut out, .Call { callee: e, args: move args }, pos, from, p.last_end())
+        } else if p.is("<") && !p.toks[p.at].spaced && p.generic_call() {
+            p.bump()
+            while !p.eat(">") { p.bump() }
+        } else {
+            break
+        }
+    }
+    e
+}
+
+/// `Set<String>()`: a type argument list directly followed by a call.
+priv fn Parser.generic_call(p: Parser) -> bool {
+    let i = p.at + 1
+    while i < p.toks.len() && (p.toks[i].kind == .Ident || p.toks[i].text == "," || p.toks[i].text == "[" || p.toks[i].text == "]") { i += 1 }
+    i + 1 < p.toks.len() && p.toks[i].text == ">" && p.toks[i + 1].text == "("
+}
+
+priv fn takes_closure(out: swift_ast.Program, e: u64) -> bool {
+    match out.exprs[e].kind {
+        .Ident(_) => true
+        .Member { .. } => true
+        _ => false
+    }
+}
+
+priv fn Parser.parse_args(mut p: Parser, mut out: swift_ast.Program) -> Vec<swift_ast.CallArg> fails { SyntaxError } {
+    let was = p.header
+    p.header = false
+    let args: Vec<swift_ast.CallArg> = []
+    while !p.is(")") {
+        let label = ""
+        if p.kind() == .Ident && p.next_is(1, ":") {
+            label = p.toks[p.at].text.clone()
+            p.bump()
+            p.bump()
+        }
+        args.push(swift_ast.CallArg { label: move label, expr: p.parse_expr(mut out)? })
+        if !p.eat(",") { break }
+    }
+    p.expect(")", "to close the argument list")?
+    p.header = was
+    args
+}
+
+priv fn Parser.parse_trailing(mut p: Parser, mut out: swift_ast.Program, mut args: Vec<swift_ast.CallArg>) fails { SyntaxError } {
+    if p.header || !p.is("{") || p.toks[p.at].fresh { return }
+    args.push(swift_ast.CallArg { label: "", expr: p.parse_closure(mut out)? })
+    while p.kind() == .Ident && p.next_is(1, ":") && p.next_is(2, "{") {
+        let label = p.name("a closure label")?
+        p.bump()
+        args.push(swift_ast.CallArg { label: move label, expr: p.parse_closure(mut out)? })
+    }
+}
+
+priv fn Parser.parse_closure(mut p: Parser, mut out: swift_ast.Program) -> u64 fails { SyntaxError } {
+    let pos = p.pos()
+    let from = p.base + p.toks[p.at].from
+    p.expect("{", "to open the closure")?
+    let params: Vec<str> = []
+    let i = p.at
+    if p.is("(") { i += 1 }
+    while i < p.toks.len() && (p.toks[i].kind == .Ident || p.toks[i].text == ",") && p.toks[i].text != "in" { i += 1 }
+    if i < p.toks.len() && p.toks[i].text == ")" { i += 1 }
+    if i < p.toks.len() && p.toks[i].kind == .Ident && p.toks[i].text == "in" && i > p.at {
+        while p.at < i {
+            if p.kind() == .Ident { params.push(p.toks[p.at].text.clone()) }
+            p.bump()
+        }
+        p.bump()
+    }
+    let body = p.parse_block_rest(mut out, pos)?
+    add(mut out, .Closure { params: move params, body: move body }, pos, from, p.last_end())
+}
+
+priv fn Parser.parse_primary(mut p: Parser, mut out: swift_ast.Program) -> u64 fails { SyntaxError } {
+    let pos = p.pos()
+    let from = p.base + p.toks[p.at].from
+    let text = p.toks[p.at].text.clone()
+    match p.kind() {
+        .Text => return p.parse_string(mut out)?
+        .Int => {
+            p.bump()
+            let digits = text.replace("_", "")
+            let n = if digits.starts_with("0x") {
+                std.num.parse_i64_radix(digits[2..], 16) catch { _ => fail SyntaxError { message: "invalid integer literal '$text'", pos: pos } }
+            } else {
+                std.num.parse_i64(digits) catch { _ => fail SyntaxError { message: "invalid integer literal '$text'", pos: pos } }
+            }
+            return add(mut out, .Int(n), pos, from, p.last_end())
+        }
+        .Double => {
+            p.bump()
+            let n = std.num.parse_f64(text.replace("_", "")) catch { _ => fail SyntaxError { message: "invalid number '$text'", pos: pos } }
+            return add(mut out, .Double(n), pos, from, p.last_end())
+        }
+        .Dollar => {
+            p.bump()
+            return add(mut out, .Binding(move text), pos, from, p.last_end())
+        }
+        .Ident => {
+            if is_reserved(text) { fail SyntaxError { message: "expected an expression, found keyword '$text'", pos: pos } }
+            p.bump()
+            let kind: swift_ast.ExprKind = match text {
+                "nil" => .Nil
+                "true" => .Bool(true)
+                "false" => .Bool(false)
+                _ => .Ident(text.clone())
+            }
+            return add(mut out, move kind, pos, from, p.last_end())
+        }
+        .Op => {}
+        _ => {
+            let found = p.found()
+            fail SyntaxError { message: "expected an expression, found $found", pos: pos }
+        }
+    }
+    if p.eat(".") {
+        let name = p.name("a member name after '.'")?
+        return add(mut out, .Implicit(move name), pos, from, p.last_end())
+    }
+    if p.eat("(") {
+        let was = p.header
+        p.header = false
+        let inner = p.parse_expr(mut out)?
+        p.header = was
+        p.expect(")", "to close the parentheses")?
+        out.exprs[inner].span = swift_ast.Span { from: from, to: p.last_end() }
+        return inner
+    }
+    if p.eat("[") {
+        let was = p.header
+        p.header = false
+        let items: Vec<u64> = []
+        while !p.is("]") {
+            items.push(p.parse_expr(mut out)?)
+            if p.is(":") { fail SyntaxError { message: "dictionary literals are not supported", pos: p.pos() } }
+            if !p.eat(",") { break }
+        }
+        p.header = was
+        p.expect("]", "to close the array")?
+        return add(mut out, .Array(move items), pos, from, p.last_end())
+    }
+    if p.is("{") { return p.parse_closure(mut out)? }
+    if p.eat("\\") {
+        let path = ""
+        while p.eat(".") {
+            if !path.is_empty() { path.push(".") }
+            path.push(p.name("a key path component")?)
+        }
+        return add(mut out, .KeyPath(move path), pos, from, p.last_end())
+    }
+    let found = p.found()
+    fail SyntaxError { message: "expected an expression, found $found", pos: pos }
+}
+
+priv fn is_reserved(word: str) -> bool {
+    match word {
+        "var" | "let" | "func" | "struct" | "class" | "enum" | "if" | "else" | "for" | "in" | "return" | "switch" | "case" | "default" | "guard" | "while" | "import" | "extension" => true
+        _ => false
+    }
+}
+
+priv fn Parser.parse_block(mut p: Parser, mut out: swift_ast.Program, what: str) -> Vec<u64> fails { SyntaxError } {
+    let open = p.pos()
+    p.expect("{", "to open the $what")?
+    let was = p.header
+    p.header = false
+    let body = p.parse_block_rest(mut out, open)?
+    p.header = was
+    body
+}
+
+priv fn Parser.parse_block_rest(mut p: Parser, mut out: swift_ast.Program, open: swift_ast.Pos) -> Vec<u64> fails { SyntaxError } {
+    p.enter()?
+    let body: Vec<u64> = []
+    while !p.is("}") {
+        if p.kind() == .End { fail SyntaxError { message: "expected '}' to close this '{'", pos: open } }
+        if p.eat(";") { continue }
+        let here = p.at
+        body.push(p.parse_stmt(mut out)?)
+        let t = p.toks[p.at]
+        if p.at > here && !t.fresh && !p.is("}") && !p.is(";") {
+            let found = p.found()
+            fail SyntaxError { message: "expected a new line or '}', found $found", pos: p.pos() }
+        }
+    }
+    p.bump()
+    p.depth -= 1
+    body
+}
+
+priv fn Parser.parse_clauses(mut p: Parser, mut out: swift_ast.Program) -> Vec<swift_ast.Clause> fails { SyntaxError } {
+    let was = p.header
+    p.header = true
+    let clauses: Vec<swift_ast.Clause> = []
+    while true {
+        let bind = ""
+        let value = swift_ast.NONE
+        if p.is("let") || p.is("var") {
+            p.bump()
+            let at = p.pos()
+            let from = p.base + p.toks[p.at].from
+            bind = p.name("a name after 'let'")?
+            if p.eat("=") { value = p.parse_expr(mut out)? } else { value = add(mut out, .Ident(bind.clone()), at, from, p.last_end()) }
+        } else {
+            value = p.parse_expr(mut out)?
+        }
+        clauses.push(swift_ast.Clause { bind: move bind, expr: value })
+        if !p.eat(",") { break }
+    }
+    p.header = was
+    clauses
+}
+
+priv fn Parser.parse_if(mut p: Parser, mut out: swift_ast.Program) -> u64 fails { SyntaxError } {
+    let pos = p.pos()
+    p.bump()
+    let clauses = p.parse_clauses(mut out)?
+    let yes = p.parse_block(mut out, "'if' body")?
+    let no: Vec<u64> = []
+    if p.eat("else") {
+        if p.is("if") {
+            no.push(p.parse_if(mut out)?)
+        } else {
+            no = p.parse_block(mut out, "'else' body")?
+        }
+    }
+    add_stmt(mut out, .If { clauses: move clauses, yes: move yes, no: move no }, pos)
+}
+
+priv fn Parser.parse_switch(mut p: Parser, mut out: swift_ast.Program) -> u64 fails { SyntaxError } {
+    let pos = p.pos()
+    p.bump()
+    let was = p.header
+    p.header = true
+    let subject = p.parse_expr(mut out)?
+    p.header = was
+    p.expect("{", "to open the 'switch' body")?
+    let cases: Vec<swift_ast.SwitchCase> = []
+    while !p.eat("}") {
+        let patterns: Vec<u64> = []
+        if p.eat("case") {
+            while true {
+                patterns.push(p.parse_expr(mut out)?)
+                if !p.eat(",") { break }
+            }
+        } else {
+            p.expect("default", "or 'case' in the 'switch' body")?
+        }
+        p.expect(":", "after the case")?
+        let body: Vec<u64> = []
+        while !p.is("case") && !p.is("default") && !p.is("}") {
+            if p.kind() == .End { fail SyntaxError { message: "expected '}' to close this 'switch'", pos: pos } }
+            if p.eat(";") { continue }
+            body.push(p.parse_stmt(mut out)?)
+        }
+        cases.push(swift_ast.SwitchCase { patterns: move patterns, body: move body })
+    }
+    add_stmt(mut out, .Switch { subject: subject, cases: move cases }, pos)
+}
+
+priv fn Parser.parse_stmt(mut p: Parser, mut out: swift_ast.Program) -> u64 fails { SyntaxError } {
+    let pos = p.pos()
+    if p.kind() == .Ident {
+        let word = p.toks[p.at].text.clone()
+        match word {
+            "if" => return p.parse_if(mut out)?
+            "switch" => return p.parse_switch(mut out)?
+            "let" | "var" => {
+                p.bump()
+                let name = p.name("a name")?
+                let ty = if p.eat(":") { p.parse_type()? } else { "" }
+                p.expect("=", "after '$name'")?
+                let value = p.parse_expr(mut out)?
+                return add_stmt(mut out, .Let { name: move name, ty: move ty, value: value }, pos)
+            }
+            "guard" => {
+                p.bump()
+                let clauses = p.parse_clauses(mut out)?
+                p.expect("else", "after the 'guard' condition")?
+                let otherwise = p.parse_block(mut out, "'guard' body")?
+                return add_stmt(mut out, .Guard { clauses: move clauses, otherwise: move otherwise }, pos)
+            }
+            "for" => {
+                p.bump()
+                let name = p.name("a loop variable")?
+                p.expect("in", "after the loop variable")?
+                let was = p.header
+                p.header = true
+                let seq = p.parse_expr(mut out)?
+                p.header = was
+                let body = p.parse_block(mut out, "'for' body")?
+                return add_stmt(mut out, .For { name: move name, seq: seq, body: move body }, pos)
+            }
+            "return" => {
+                p.bump()
+                let bare = p.is("}") || p.is(";") || p.toks[p.at].fresh
+                let value = if bare { swift_ast.NONE } else { p.parse_expr(mut out)? }
+                return add_stmt(mut out, .Return(value), pos)
+            }
+            "while" | "repeat" | "do" | "func" | "struct" => fail SyntaxError { message: "'$word' is not supported here", pos: pos }
+            _ => {}
+        }
+    }
+    let target = p.parse_expr(mut out)?
+    if p.is("=") || p.is("+=") || p.is("-=") || p.is("*=") || p.is("/=") {
+        let op = p.toks[p.at].text.clone()
+        p.bump()
+        let value = p.parse_expr(mut out)?
+        return add_stmt(mut out, .Assign { op: move op, target: target, value: value }, pos)
+    }
+    add_stmt(mut out, .Expr(target), pos)
+}
+
+/// Attributes and access modifiers in front of a declaration.
+priv struct Prefix {
+    wrapper: str
+    is_static: bool
+}
+
+priv fn Parser.parse_prefix(mut p: Parser) -> Prefix fails { SyntaxError } {
+    let out = Prefix { wrapper: "", is_static: false }
+    while true {
+        if p.kind() == .At {
+            let name = p.toks[p.at].text.clone()
+            if name != "ViewBuilder" && name != "MainActor" && name != "main" { out.wrapper = move name }
+            p.bump()
+            if p.is("(") && !p.toks[p.at].spaced {
+                let depth: u64 = 0
+                while true {
+                    if p.kind() == .End { fail SyntaxError { message: "expected ')' to close the attribute", pos: p.pos() } }
+                    if p.is("(") { depth += 1 }
+                    if p.is(")") { depth -= 1 }
+                    p.bump()
+                    if depth == 0 { break }
+                }
+            }
+        } else if p.is("static") {
+            out.is_static = true
+            p.bump()
+        } else if p.is("private") || p.is("public") || p.is("internal") || p.is("fileprivate") || p.is("final") || p.is("mutating") || p.is("override") || p.is("lazy") || p.is("weak") || p.is("nonisolated") {
+            p.bump()
+            if p.is("(") && p.next_is(1, "set") {
+                p.bump()
+                p.bump()
+                p.expect(")", "after 'set'")?
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn Parser.parse_params(mut p: Parser, mut out: swift_ast.Program) -> Vec<swift_ast.Param> fails { SyntaxError } {
+    p.expect("(", "to open the parameter list")?
+    let params: Vec<swift_ast.Param> = []
+    while !p.is(")") {
+        while p.kind() == .At { p.bump() }
+        let label = p.name("a parameter name")?
+        let name = if p.kind() == .Ident { p.name("a parameter name")? } else { label.clone() }
+        p.expect(":", "after the parameter name")?
+        while p.kind() == .At { p.bump() }
+        let ty = p.parse_type()?
+        let value = if p.eat("=") { p.parse_expr(mut out)? } else { swift_ast.NONE }
+        params.push(swift_ast.Param { label: move label, name: move name, ty: move ty, value: value })
+        if !p.eat(",") { break }
+    }
+    p.expect(")", "to close the parameter list")?
+    params
+}
+
+priv fn Parser.parse_func(mut p: Parser, mut out: swift_ast.Program, is_static: bool) -> swift_ast.SwiftFunc fails { SyntaxError } {
+    let pos = p.pos()
+    p.bump()
+    let name = p.name("a function name")?
+    let params = p.parse_params(mut out)?
+    let ret = if p.eat("->") { p.parse_type()? } else { "" }
+    let body = p.parse_block(mut out, "body of '$name'")?
+    swift_ast.SwiftFunc { name: move name, params: move params, ret: move ret, body: move body, is_property: false, is_static: is_static, pos: pos }
+}
+
+/// `var`/`let` member: a stored property, or a computed one when a block follows.
+priv fn Parser.parse_property(mut p: Parser, mut out: swift_ast.Program, move prefix: Prefix, mut decl: swift_ast.SwiftStruct) fails { SyntaxError } {
+    let pos = p.pos()
+    p.bump()
+    let name = p.name("a property name")?
+    let ty = if p.eat(":") { p.parse_type()? } else { "" }
+    let fixed = prefix.is_static
+    if p.eat("=") {
+        let value = p.parse_expr(mut out)?
+        decl.props.push(swift_ast.StateVar { name: move name, wrapper: prefix.wrapper.clone(), ty: move ty, value: value, is_static: fixed, pos: pos })
+        return
+    }
+    if p.is("{") {
+        let getter = p.next_is(1, "get") && p.next_is(2, "{")
+        if getter {
+            p.bump()
+            p.bump()
+        }
+        let body = p.parse_block(mut out, "body of '$name'")?
+        if getter { p.expect("}", "after the getter; setters are not supported")? }
+        decl.funcs.push(swift_ast.SwiftFunc { name: move name, params: [], ret: move ty, body: move body, is_property: true, is_static: fixed, pos: pos })
+        return
+    }
+    if ty.is_empty() { fail SyntaxError { message: "'$name' needs a type or an initial value", pos: pos } }
+    decl.props.push(swift_ast.StateVar { name: move name, wrapper: prefix.wrapper.clone(), ty: move ty, value: swift_ast.NONE, is_static: fixed, pos: pos })
+}
+
+priv fn Parser.parse_member(mut p: Parser, mut out: swift_ast.Program, mut decl: swift_ast.SwiftStruct) fails { SyntaxError } {
+    let prefix = p.parse_prefix()?
+    if p.is("var") || p.is("let") {
+        p.parse_property(mut out, move prefix, mut decl)?
+    } else if p.is("func") {
+        decl.funcs.push(p.parse_func(mut out, prefix.is_static)?)
+    } else if p.is("case") && decl.kind == "enum" {
+        p.bump()
+        while true {
+            let name = p.name("a case name")?
+            let raw = if p.eat("=") { p.parse_expr(mut out)? } else { swift_ast.NONE }
+            decl.cases.push(swift_ast.EnumCase { name: move name, raw: raw })
+            if !p.eat(",") { break }
+        }
+    } else if p.is("struct") || p.is("class") || p.is("enum") {
+        p.parse_nominal(mut out)?
+    } else if p.is("init") {
+        fail SyntaxError { message: "custom 'init' is not supported; use the memberwise initializer", pos: p.pos() }
+    } else {
+        let found = p.found()
+        fail SyntaxError { message: "expected a member declaration, found $found", pos: p.pos() }
+    }
+}
+
+/// Moves past the broken member that starts at `start`, using brace depth.
+priv fn Parser.recover_member(mut p: Parser, start: u64) {
+    p.at = start
+    p.header = false
+    let depth: u64 = 0
+    while p.kind() != .End {
+        if p.is("{") { depth += 1 }
+        if p.is("}") {
+            if depth == 0 { return }
+            depth -= 1
+        }
+        p.bump()
+        let t = p.toks[p.at]
+        if depth == 0 && t.fresh && (t.kind == .At || p.is("var") || p.is("let") || p.is("func") || p.is("private") || p.is("static") || p.is("}")) { return }
+        if t.fresh && t.col == 1 && starts_decl(p) { return }
+    }
+}
+
+priv fn starts_decl(p: Parser) -> bool {
+    p.is("struct") || p.is("class") || p.is("enum") || p.is("extension") || p.is("import") || p.is("final") || (p.kind() == .At && p.toks[p.at].text == "main")
+}
+
+priv fn Parser.parse_nominal(mut p: Parser, mut out: swift_ast.Program) fails { SyntaxError } {
+    let kind = p.toks[p.at].text.clone()
+    let pos = p.pos()
+    p.bump()
+    let name = p.name("a type name")?
+    let conforms: Vec<str> = []
+    if p.eat("<") {
+        while !p.eat(">") {
+            if p.kind() == .End { fail SyntaxError { message: "expected '>' to close the generic parameters", pos: pos } }
+            p.bump()
+        }
+    }
+    if p.eat(":") {
+        while true {
+            conforms.push(p.parse_type()?)
+            if !p.eat(",") { break }
+        }
+    }
+    let open = p.pos()
+    p.expect("{", "to open '$name'")?
+    let decl = swift_ast.SwiftStruct { kind: kind.clone(), name: name.clone(), conforms: move conforms, props: [], funcs: [], cases: [], broken: false, pos: pos }
+    while !p.eat("}") {
+        if p.kind() == .End || (p.toks[p.at].col == 1 && starts_decl(p)) {
+            out.report(open, "error", "expected '}' to close '$name'")
+            decl.broken = true
+            break
+        }
+        if p.eat(";") { continue }
+        let start = p.at
+        try { p.parse_member(mut out, mut decl)? } catch {
+            SyntaxError { message, pos: at } => {
+                out.report(at, "error", message)
+                decl.broken = true
+                p.depth = 0
+                p.recover_member(start)
+            }
+        }
+    }
+    if kind == "extension" && out.type_index.get_cloned(name) is .Some(i) {
+        for prop in move decl.props { out.types[i].props.push(move prop) }
+        for f in move decl.funcs { out.types[i].funcs.push(move f) }
+        if decl.broken { out.types[i].broken = true }
+        return
+    }
+    if out.type_index.get_cloned(name) is .Some(i) {
+        if out.types[i].kind == "extension" {
+            for prop in move std.mem.take(mut out.types[i].props) { decl.props.push(move prop) }
+            for f in move std.mem.take(mut out.types[i].funcs) { decl.funcs.push(move f) }
+            out.types[i] = move decl
+            return
+        }
+        out.report(pos, "error", "invalid redeclaration of '$name'")
+        return
+    }
+    out.type_index.insert(move name, out.types.len())
+    out.types.push(move decl)
+}
+
+priv fn Parser.parse_top(mut p: Parser, mut out: swift_ast.Program) fails { SyntaxError } {
+    if p.eat("import") {
+        let _ = p.name("a module name")?
+        return
+    }
+    if p.kind() == .Hash {
+        p.bump()
+        if p.eat("(") { let _ = p.parse_args(mut out)? }
+        let _ = p.parse_closure(mut out)?
+        return
+    }
+    let prefix = p.parse_prefix()?
+    if p.is("struct") || p.is("class") || p.is("enum") || p.is("extension") { return p.parse_nominal(mut out)? }
+    if p.is("let") || p.is("var") {
+        let pos = p.pos()
+        p.bump()
+        let name = p.name("a name")?
+        let ty = if p.eat(":") { p.parse_type()? } else { "" }
+        p.expect("=", "after '$name'")?
+        let value = p.parse_expr(mut out)?
+        out.globals.push(swift_ast.StateVar { name: move name, wrapper: prefix.wrapper.clone(), ty: move ty, value: value, is_static: true, pos: pos })
+        return
+    }
+    let found = p.found()
+    fail SyntaxError { message: "expected a declaration, found $found", pos: p.pos() }
+}
+
+priv fn parse_file(mut out: swift_ast.Program, file: u64, content: str) {
+    let toks = tokenize(content, file, 1, 1) catch {
+        SyntaxError { message, pos } => {
+            out.report(pos, "error", message)
+            return
+        }
+    }
+    let p = Parser { toks: move toks, at: 0, file: file, depth: 0, header: false, base: 0 }
+    while p.kind() != .End {
+        if p.eat(";") { continue }
+        try { p.parse_top(mut out)? } catch {
+            SyntaxError { message, pos } => {
+                out.report(pos, "error", message)
+                p.depth = 0
+                p.header = false
+                p.bump()
+                while p.kind() != .End && !(p.toks[p.at].col == 1 && starts_decl(p)) { p.bump() }
+            }
+        }
+    }
+}
+
+/// Parses every file. Errors land in `diagnostics`; whatever parsed is still usable.
+pub fn parse_project(files: Vec<swift_ast.SourceFile>) -> swift_ast.Program {
+    let out = swift_ast.Program.new()
+    for f in files {
+        out.files.push(f.name.clone())
+        out.sources.push(f.content.clone())
+    }
+    for i in 0..files.len() { parse_file(mut out, i, files[i].content) }
+    out
+}
